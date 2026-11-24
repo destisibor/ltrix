@@ -154,7 +154,7 @@
 
                 <div class="space-y-3" id="community-buttons-container">
                     <!-- WhatsApp Fintech Button -->
-                    <a id="btn-join-whatsapp" href="#" target="_blank"
+                    <a id="btn-join-whatsapp" href="#" target="_blank" rel="noopener noreferrer"
                         class="hidden group relative w-full py-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-emerald-500/40 text-white font-bold text-sm transition-all overflow-hidden flex items-center justify-center gap-2.5 shadow-sm hover:shadow-emerald-500/10">
                         <div
                             class="absolute inset-0 w-full h-full bg-gradient-to-r from-emerald-500/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity">
@@ -167,7 +167,7 @@
                     </a>
 
                     <!-- Telegram Fintech Button -->
-                    <a id="btn-join-telegram" href="#" target="_blank"
+                    <a id="btn-join-telegram" href="#" target="_blank" rel="noopener noreferrer"
                         class="hidden group relative w-full py-3.5 rounded-xl bg-slate-950 border border-slate-800 hover:border-sky-500/40 text-white font-bold text-sm transition-all overflow-hidden flex items-center justify-center gap-2.5 shadow-sm hover:shadow-sky-500/10">
                         <div
                             class="absolute inset-0 w-full h-full bg-gradient-to-r from-sky-500/10 to-transparent opacity-0 group-hover:opacity-100 transition-opacity">
@@ -226,8 +226,9 @@
                         class="w-full p-3 rounded-lg bg-slate-950 border border-slate-700 text-amber-400 font-mono tracking-widest text-center text-lg focus:outline-none focus:border-emerald-500" />
                 </div>
                 <div>
-                    <label class="block text-xs text-slate-400 mb-1">New Password</label>
-                    <input type="password" id="forgot-new-password" required minlength="6" placeholder="••••••••••"
+                    <label class="block text-xs text-slate-400 mb-1">New Password (min 8 characters)</label>
+                    <input type="password" id="forgot-new-password" required minlength="8" maxlength="128"
+                        placeholder="••••••••••"
                         class="w-full p-3 rounded-lg bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-emerald-500 text-sm" />
                 </div>
                 <div class="flex justify-between items-center gap-3 pt-2">
@@ -394,7 +395,7 @@
                                     Forgot Password?
                                 </button>
                             </div>
-                            <input type="password" id="password" required placeholder="••••••••••"
+                            <input type="password" id="password" required maxlength="128" placeholder="••••••••••"
                                 class="w-full p-3 rounded-lg bg-slate-800 border border-slate-700 text-base focus:border-emerald-500 focus:outline-none" />
                         </div>
 
@@ -1374,6 +1375,7 @@
             <div id="admin-users-list" class="space-y-3 max-h-96 overflow-y-auto pr-1 text-[10px] sm:text-xs"></div>
         </div>
     </div>
+
     <!-- JS Logic -->
     <script>
         function escapeHtml(str) {
@@ -1384,6 +1386,24 @@
                 .replace(/"/g, '&quot;')
                 .replace(/'/g, '&#39;');
         }
+
+        function safeHttpsUrl(url) {
+            try {
+                const parsed = new URL(String(url || '').trim());
+                return parsed.protocol === 'https:' ? parsed.toString() : null;
+            } catch (_) {
+                return null;
+            }
+        }
+
+        function csvSafeCell(val) {
+            const raw = String(val ?? '');
+            const neutralized = /^[=+\-@\t\r]/.test(raw) ? `'${raw}` : raw;
+            return `"${neutralized.replace(/"/g, '""')}"`;
+        }
+
+        // Remove any legacy localStorage tokens left from previous versions
+        ['ltrix_token', 'ltrix_role', 'ltrix_admin_token', 'ltrix_admin_role'].forEach(k => localStorage.removeItem(k));
 
         // === HAMBURGER MENU LOGIC ===
 
@@ -1424,12 +1444,12 @@
 
         async function fetchPublicLandingStats() {
             try {
-                const res = await fetch('/api/public/platform-stats');
+                const res = await fetch('/api/public/platform-stats', { credentials: 'same-origin' });
                 const data = await res.json();
 
-                if (data.totalMembersCount) {
+                if (data.totalMembersCount !== undefined) {
                     const el = document.getElementById('public-total-members');
-                    if (el) el.innerText = data.totalMembersCount.toLocaleString();
+                    if (el) el.innerText = Number(data.totalMembersCount).toLocaleString();
                 }
 
                 if (data.recentPayouts && data.recentPayouts.length > 0) {
@@ -1438,7 +1458,7 @@
                     const elName = document.getElementById('public-recent-user');
                     const elAmt = document.getElementById('public-recent-amount');
                     if (elName) elName.innerText = obscuredName;
-                    if (elAmt) elAmt.innerText = `$${latest.amount.toFixed(2)}`;
+                    if (elAmt) elAmt.innerText = `$${Number(latest.amount || 0).toFixed(2)}`;
                 }
             } catch (err) {
                 console.error('Failed to load public stats:', err);
@@ -1452,9 +1472,11 @@
         let adminActiveUserId = null;
         let dashboardRefreshInterval = null;
 
-        let token = localStorage.getItem('ltrix_token');
-        let role = localStorage.getItem('ltrix_role');
-        let currentView = localStorage.getItem('ltrix_view') || (role === 'SUPERADMIN' ? 'ADMIN' : 'USER');
+        // Cookie-backed in-memory session state (no JWTs in localStorage)
+        let isAuthenticated = false;
+        let role = null;
+        let currentView = localStorage.getItem('ltrix_view') || 'USER';
+        let isLoggingOut = false;
 
         function updateAdminPortalButtons() {
             const userSwitchBtn = document.getElementById('user-switch-btn');
@@ -1559,23 +1581,41 @@
             });
         }
 
-        // === URL REFERRAL CODE AUTO-POPULATION & INIT ===
-        (function initReferralAndAuth() {
+        // === URL REFERRAL CODE AUTO-POPULATION & SESSION RESTORE ===
+        (async function initReferralAndAuth() {
             const urlParams = new URLSearchParams(window.location.search);
             const refParam = urlParams.get('ref');
             if (refParam) {
                 const refInput = document.getElementById('referralCode');
                 if (refInput) refInput.value = refParam.trim().toUpperCase();
-                if (!token) {
-                    toggleAuth('register');
-                }
             }
-            fetchPublicLandingStats();
-        })();
 
-        if (token && role) {
-            showApp();
-        }
+            fetchPublicLandingStats();
+
+            try {
+                const session = await apiCall('/api/auth/session');
+                if (session && session.authenticated && session.role) {
+                    isAuthenticated = true;
+                    role = session.role;
+                    const savedView = localStorage.getItem('ltrix_view');
+                    if (role === 'SUPERADMIN') {
+                        currentView = 'ADMIN';
+                    } else if (role === 'ADMIN') {
+                        currentView = (savedView === 'USER' || savedView === 'ADMIN') ? savedView : 'ADMIN';
+                    } else {
+                        currentView = 'USER';
+                    }
+                    showApp();
+                    return;
+                }
+            } catch (_) {
+                // Stay on authentication screen
+            }
+
+            if (refParam) {
+                toggleAuth('register');
+            }
+        })();
 
         function switchView(view) {
             // STRICT FRONTEND SECURITY CHECK
@@ -1667,6 +1707,10 @@
             const otp = document.getElementById('forgot-otp').value.trim();
             const newPassword = document.getElementById('forgot-new-password').value;
 
+            if (newPassword.length < 8 || newPassword.length > 128) {
+                return showToast('New password must be between 8 and 128 characters long.', 'error');
+            }
+
             const btn = document.getElementById('btn-reset-pw');
             btn.disabled = true;
             btn.innerText = 'Resetting...';
@@ -1696,17 +1740,9 @@
 
             try {
                 if (currentAuthMode === 'login') {
-                    const res = await fetch('/api/auth/login', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ identifier, password })
-                    });
-                    const data = await res.json();
-                    if (!res.ok) throw new Error(data.error || 'Login failed');
+                    const data = await apiCall('/api/auth/login', 'POST', { identifier, password });
 
-                    localStorage.setItem('ltrix_token', data.token);
-                    localStorage.setItem('ltrix_role', data.role);
-                    token = data.token;
+                    isAuthenticated = true;
                     role = data.role;
 
                     const savedView = localStorage.getItem('ltrix_view');
@@ -1723,25 +1759,21 @@
                     showToast(`Welcome back, ${data.username}!`, 'success');
                     showApp();
                 } else {
+                    if (password.length < 8 || password.length > 128) {
+                        throw new Error('Password must be between 8 and 128 characters long.');
+                    }
+
                     const username = document.getElementById('username').value.trim();
                     const email = document.getElementById('email').value.trim();
                     const phone = document.getElementById('phone').value.trim();
                     const referralCode = document.getElementById('referralCode').value.trim();
 
-                    const res = await fetch('/api/auth/register', {
-                        method: 'POST',
-                        headers: { 'Content-Type': 'application/json' },
-                        body: JSON.stringify({ username, email, phone, password, referralCode })
-                    });
-                    const data = await res.json();
-                    if (!res.ok) throw new Error(data.error || 'Registration failed');
+                    const data = await apiCall('/api/auth/register', 'POST', { username, email, phone, password, referralCode });
 
-                    localStorage.setItem('ltrix_token', data.token);
-                    localStorage.setItem('ltrix_role', data.role);
-                    localStorage.setItem('ltrix_view', 'USER');
-                    token = data.token;
+                    isAuthenticated = true;
                     role = data.role;
                     currentView = 'USER';
+                    localStorage.setItem('ltrix_view', 'USER');
 
                     showToast('Account created successfully!', 'success');
                     showApp();
@@ -1787,35 +1819,56 @@
 
                 loadDashboard();
                 dashboardRefreshInterval = setInterval(() => {
-                    if (token && currentView === 'USER') loadDashboard();
+                    if (isAuthenticated && currentView === 'USER') loadDashboard();
                 }, 30000);
             }
         }
 
-        function logout() {
+        async function logout(silent = false) {
+            if (isLoggingOut) return;
+            isLoggingOut = true;
+
             if (dashboardRefreshInterval) {
                 clearInterval(dashboardRefreshInterval);
                 dashboardRefreshInterval = null;
             }
-            localStorage.removeItem('ltrix_token');
-            localStorage.removeItem('ltrix_role');
-            localStorage.removeItem('ltrix_view');
-            token = null;
+
+            try {
+                await fetch('/api/auth/logout', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                });
+            } catch (_) {
+                // Proceed with local UI cleanup even if network drops
+            }
+
+            ['ltrix_token', 'ltrix_role', 'ltrix_admin_token', 'ltrix_admin_role', 'ltrix_view'].forEach(k => localStorage.removeItem(k));
+            isAuthenticated = false;
             role = null;
             currentView = 'USER';
+            currentUser = null;
+            dashboardData = null;
+            adminActiveUserId = null;
+
             updateAdminPortalButtons();
             document.getElementById('app-screen').classList.add('hidden');
             document.getElementById('admin-screen').classList.add('hidden');
             document.getElementById('auth-screen').classList.remove('hidden');
             fetchPublicLandingStats();
-            showToast('Logged out successfully.', 'info');
+            if (!silent) {
+                showToast('Logged out successfully.', 'info');
+            }
+            isLoggingOut = false;
         }
 
         async function apiCall(endpoint, method = 'GET', body = null) {
-            const headers = { 'Content-Type': 'application/json' };
-            if (token) headers['Authorization'] = `Bearer ${token}`;
+            const headers = {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest'
+            };
 
-            const config = { method, headers };
+            const config = { method, headers, credentials: 'same-origin' };
             if (body) config.body = JSON.stringify(body);
 
             const res = await fetch(endpoint, config);
@@ -1845,7 +1898,6 @@
                 // Sync live role from database (handles live promotions/demotions without forcing a view jump)
                 if (data.user.role && data.user.role !== role) {
                     role = data.user.role;
-                    localStorage.setItem('ltrix_role', role);
                 }
                 updateAdminPortalButtons();
 
@@ -1955,7 +2007,7 @@
                     </div>
                 `).join('') || '<p class="text-slate-500 text-center">No notifications.</p>';
 
-                // --- Community Popup Logic ---
+                // --- Community Popup Logic (HTTPS-validated) ---
                 if (data.communitySettings && data.communitySettings.enabled) {
                     const hasSeenPopup = sessionStorage.getItem('ltrix_community_shown');
 
@@ -1964,17 +2016,19 @@
                         const btnTg = document.getElementById('btn-join-telegram');
 
                         let shouldShow = false;
+                        const safeWa = data.communitySettings.whatsappEnabled ? safeHttpsUrl(data.communitySettings.whatsappLink) : null;
+                        const safeTg = data.communitySettings.telegramEnabled ? safeHttpsUrl(data.communitySettings.telegramLink) : null;
 
-                        if (data.communitySettings.whatsappEnabled && data.communitySettings.whatsappLink) {
-                            btnWa.href = data.communitySettings.whatsappLink;
+                        if (safeWa) {
+                            btnWa.href = safeWa;
                             btnWa.classList.remove('hidden');
                             shouldShow = true;
                         } else {
                             btnWa.classList.add('hidden');
                         }
 
-                        if (data.communitySettings.telegramEnabled && data.communitySettings.telegramLink) {
-                            btnTg.href = data.communitySettings.telegramLink;
+                        if (safeTg) {
+                            btnTg.href = safeTg;
                             btnTg.classList.remove('hidden');
                             shouldShow = true;
                         } else {
@@ -2161,8 +2215,15 @@
                     showToast(err.message, 'error');
                 }
 
-                if (err.message === 'Invalid or expired token' || err.message === 'Authentication required' || err.message.includes('suspended') || err.message.includes('locked') || err.message.includes('Admin account cannot access member dashboard')) {
-                    logout();
+                if (
+                    err.message === 'Invalid or expired token' ||
+                    err.message === 'Authentication required' ||
+                    err.message.includes('Session expired') ||
+                    err.message.includes('suspended') ||
+                    err.message.includes('locked') ||
+                    err.message.includes('Admin account cannot access member dashboard')
+                ) {
+                    logout(true);
                 }
             }
         }
@@ -2509,11 +2570,11 @@
             }
             const headers = ['Date', 'Type', 'Description', 'Amount', 'Status'];
             const rows = window.allTransactions.map(t => [
-                new Date(t.createdAt).toISOString(),
-                t.type,
-                `"${t.description.replace(/"/g, '""')}"`,
-                t.amount.toFixed(3),
-                t.status
+                csvSafeCell(new Date(t.createdAt).toISOString()),
+                csvSafeCell(t.type),
+                csvSafeCell(t.description),
+                Number(t.amount || 0).toFixed(3),
+                csvSafeCell(t.status)
             ]);
             const csvContent = "data:text/csv;charset=utf-8," + [headers.join(','), ...rows.map(e => e.join(','))].join('\n');
             const encodedUri = encodeURI(csvContent);
@@ -2640,7 +2701,7 @@
                 `).join('');
 
                 // Render Users
-                const currentAdminRole = localStorage.getItem('ltrix_role');
+                const currentAdminRole = role;
                 document.getElementById('admin-users-list').innerHTML = data.users.map(u => {
                     const isSuper = u.role === 'SUPERADMIN';
                     return `
@@ -2676,20 +2737,39 @@
                     `;
                 }).join('');
 
-                // Render Audit Logs
+                // Render Unified Admin Audit Trail (with fallback to manualAuditLogs)
                 const auditContainer = document.getElementById('admin-audit-logs');
                 if (auditContainer) {
-                    auditContainer.innerHTML = data.manualAuditLogs.map(log => `
-                        <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col gap-1">
-                            <div class="flex justify-between items-start">
-                                <p class="font-bold text-white text-[11px] sm:text-xs">Admin: <span class="text-emerald-400">${escapeHtml(log.adminIdentifier)}</span></p>
-                                <span class="text-[9px] text-slate-500">${escapeHtml(new Date(log.createdAt).toLocaleString())}</span>
+                    if (Array.isArray(data.adminAuditLogs) && data.adminAuditLogs.length > 0) {
+                        auditContainer.innerHTML = data.adminAuditLogs.map(log => `
+                            <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col gap-1">
+                                <div class="flex justify-between items-start gap-2">
+                                    <p class="font-bold text-white text-[11px] sm:text-xs">
+                                        <span class="text-indigo-400">[${escapeHtml(log.action)}]</span>
+                                        <span class="text-emerald-400 ml-1">${escapeHtml(log.adminIdentifier)}</span>
+                                        <span class="text-[9px] text-slate-500">(${escapeHtml(log.adminRole)})</span>
+                                    </p>
+                                    <span class="text-[9px] text-slate-500 shrink-0">${escapeHtml(new Date(log.createdAt).toLocaleString())}</span>
+                                </div>
+                                ${log.targetUserId ? `<p class="text-slate-400 text-[10px]">Target: <strong class="text-white">${escapeHtml(log.targetUserId.username || '')}</strong> (${escapeHtml(log.targetUserId.email || '')})</p>` : ''}
+                                <p class="text-slate-300 text-[10px] border-t border-slate-800 pt-1">${escapeHtml(log.details)}</p>
                             </div>
-                            <p class="text-slate-300">Action: Credited <strong class="text-white">${escapeHtml(log.userId?.username || 'User')}</strong> with <strong class="text-sky-400">$${Number(log.usdAmountCredited || 0).toFixed(2)} USD</strong></p>
-                            <p class="text-slate-400 text-[10px]">Method: ${escapeHtml(log.paymentMethod)} | Ref: ${escapeHtml(log.txidOrReference)}</p>
-                            <p class="text-amber-400 text-[10px] mt-1 border-t border-slate-800 pt-1">Note: ${escapeHtml(log.adminNote)}</p>
-                        </div>
-                    `).join('') || '<p class="text-slate-500 text-center py-2">No audit logs found.</p>';
+                        `).join('');
+                    } else if (Array.isArray(data.manualAuditLogs) && data.manualAuditLogs.length > 0) {
+                        auditContainer.innerHTML = data.manualAuditLogs.map(log => `
+                            <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col gap-1">
+                                <div class="flex justify-between items-start">
+                                    <p class="font-bold text-white text-[11px] sm:text-xs">Admin: <span class="text-emerald-400">${escapeHtml(log.adminIdentifier)}</span></p>
+                                    <span class="text-[9px] text-slate-500">${escapeHtml(new Date(log.createdAt).toLocaleString())}</span>
+                                </div>
+                                <p class="text-slate-300">Action: Credited <strong class="text-white">${escapeHtml(log.userId?.username || 'User')}</strong> with <strong class="text-sky-400">$${Number(log.usdAmountCredited || 0).toFixed(2)} USD</strong></p>
+                                <p class="text-slate-400 text-[10px]">Method: ${escapeHtml(log.paymentMethod)} | Ref: ${escapeHtml(log.txidOrReference)}</p>
+                                <p class="text-amber-400 text-[10px] mt-1 border-t border-slate-800 pt-1">Note: ${escapeHtml(log.adminNote)}</p>
+                            </div>
+                        `).join('');
+                    } else {
+                        auditContainer.innerHTML = '<p class="text-slate-500 text-center py-2">No audit logs found.</p>';
+                    }
                 }
 
             } catch (err) {
@@ -2700,10 +2780,13 @@
 
                 if (err.message.includes('Admin access denied')) {
                     role = 'USER';
-                    localStorage.setItem('ltrix_role', 'USER');
                     switchView('USER');
-                } else if (err.message.includes('token') || err.message.includes('authentication')) {
-                    logout();
+                } else if (
+                    err.message.includes('token') ||
+                    err.message.includes('authentication') ||
+                    err.message.includes('Session expired')
+                ) {
+                    logout(true);
                 }
             }
         }
@@ -2788,19 +2871,19 @@
                 telegramLink: document.getElementById('set-comm-tg-link').value
             };
 
-            try {
-                const btn = e.target.querySelector('button[type="submit"]');
-                const originalText = btn.innerHTML;
-                btn.innerHTML = 'Saving...';
-                btn.disabled = true;
+            const btn = e.target.querySelector('button[type="submit"]');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = 'Saving...';
+            btn.disabled = true;
 
+            try {
                 const data = await apiCall('/api/admin/community-settings', 'PUT', payload);
                 showToast(data.message, 'success');
-
-                btn.innerHTML = originalText;
-                btn.disabled = false;
             } catch (err) {
                 showToast(err.message, 'error');
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
             }
         }
 

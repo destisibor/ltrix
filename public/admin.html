@@ -119,13 +119,14 @@
 
         <form id="auth-form" onsubmit="handleAdminLogin(event)" class="space-y-5">
             <div>
-                <label class="block text-xs font-semibold text-slate-400 mb-1">Admin Identifier (Phone/ID/Email)</label>
-                <input type="text" id="admin-identifier" required placeholder="Enter admin ID"
+                <label class="block text-xs font-semibold text-slate-400 mb-1">Admin Identifier
+                    (Username/Phone/Email)</label>
+                <input type="text" id="admin-identifier" required placeholder="Enter admin username or email"
                     class="w-full p-3 rounded-lg bg-slate-950 border border-slate-700 focus:border-emerald-500 focus:outline-none" />
             </div>
             <div>
                 <label class="block text-xs font-semibold text-slate-400 mb-1">Password</label>
-                <input type="password" id="admin-password" required placeholder="••••••••••"
+                <input type="password" id="admin-password" required maxlength="128" placeholder="••••••••••"
                     class="w-full p-3 rounded-lg bg-slate-950 border border-slate-700 focus:border-emerald-500 focus:outline-none" />
             </div>
             <button type="submit" id="login-btn"
@@ -359,6 +360,13 @@
                     </div>
                 </div>
 
+                <!-- Unified Admin Audit Trail -->
+                <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 space-y-4">
+                    <h2 class="text-lg font-bold text-indigo-400 border-b border-slate-800 pb-2">📋 Admin Audit Trail
+                    </h2>
+                    <div id="admin-audit-logs" class="space-y-3 max-h-72 overflow-y-auto pr-1 text-xs"></div>
+                </div>
+
                 <!-- Pending Deposits -->
                 <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 space-y-4">
                     <h2 class="text-lg font-bold text-amber-400 border-b border-slate-800 pb-2">⏳ Pending Deposits (NGN
@@ -425,8 +433,13 @@
     <!-- JS LOGIC & CUSTOM NOTIFICATIONS            -->
     <!-- ========================================== -->
     <script>
-        let adminToken = localStorage.getItem('ltrix_admin_token') || localStorage.getItem('ltrix_token');
-        let adminRole = localStorage.getItem('ltrix_admin_role') || localStorage.getItem('ltrix_role');
+        // Clear any legacy localStorage tokens left from older builds
+        ['ltrix_token', 'ltrix_role', 'ltrix_admin_token', 'ltrix_admin_role'].forEach(k => localStorage.removeItem(k));
+
+        // Cookie-backed in-memory session state (no JWTs in localStorage)
+        let isAuthenticated = false;
+        let adminRole = null;
+        let isLoggingOut = false;
         let activeUserId = null;
         let globalUsersList = [];
         let currentUserPage = 1;
@@ -519,12 +532,14 @@
             });
         }
 
-        // === API HELPER ===
+        // === API HELPER (HttpOnly Cookie Auth + CSRF Header) ===
         async function apiCall(endpoint, method = 'GET', body = null) {
-            const headers = { 'Content-Type': 'application/json' };
-            if (adminToken) headers['Authorization'] = `Bearer ${adminToken}`;
+            const headers = {
+                'Content-Type': 'application/json',
+                'X-Requested-With': 'XMLHttpRequest'
+            };
 
-            const config = { method, headers };
+            const config = { method, headers, credentials: 'same-origin' };
             if (body) config.body = JSON.stringify(body);
 
             const res = await fetch(endpoint, config);
@@ -533,10 +548,19 @@
             return data;
         }
 
-        // === AUTHENTICATION ===
-        if (adminToken && (adminRole === 'ADMIN' || adminRole === 'SUPERADMIN' || !adminRole)) {
-            showAdminApp();
-        }
+        // === AUTHENTICATION & SESSION RESTORE ===
+        (async function restoreAdminSession() {
+            try {
+                const session = await apiCall('/api/auth/session');
+                if (session && session.authenticated && (session.role === 'ADMIN' || session.role === 'SUPERADMIN')) {
+                    isAuthenticated = true;
+                    adminRole = session.role;
+                    showAdminApp();
+                }
+            } catch (_) {
+                // Stay on admin login screen
+            }
+        })();
 
         async function handleAdminLogin(e) {
             e.preventDefault();
@@ -547,24 +571,20 @@
             btn.disabled = true; btn.innerHTML = 'Authenticating...';
 
             try {
-                const res = await fetch('/api/auth/login', {
-                    method: 'POST',
-                    headers: { 'Content-Type': 'application/json' },
-                    body: JSON.stringify({ identifier, password })
-                });
-                const data = await res.json();
+                const data = await apiCall('/api/auth/login', 'POST', { identifier, password });
 
-                if (!res.ok) throw new Error(data.error || 'Login failed');
                 if (data.role !== 'ADMIN' && data.role !== 'SUPERADMIN') {
+                    await fetch('/api/auth/logout', {
+                        method: 'POST',
+                        credentials: 'same-origin',
+                        headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                    }).catch(() => { });
                     throw new Error('Access denied. Admin credentials required.');
                 }
 
-                localStorage.setItem('ltrix_admin_token', data.token);
-                localStorage.setItem('ltrix_admin_role', data.role);
-                localStorage.setItem('ltrix_token', data.token);
-                localStorage.setItem('ltrix_role', data.role);
-                adminToken = data.token;
+                isAuthenticated = true;
                 adminRole = data.role;
+                document.getElementById('admin-password').value = '';
 
                 showToast('Admin access granted.', 'success');
                 showAdminApp();
@@ -575,16 +595,34 @@
             }
         }
 
-        function adminLogout() {
-            localStorage.removeItem('ltrix_admin_token');
-            localStorage.removeItem('ltrix_admin_role');
-            localStorage.removeItem('ltrix_token');
-            localStorage.removeItem('ltrix_role');
-            adminToken = null;
+        async function adminLogout(silent = false) {
+            if (isLoggingOut) return;
+            isLoggingOut = true;
+
+            try {
+                await fetch('/api/auth/logout', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' }
+                });
+            } catch (_) {
+                // Continue clearing local UI state even if network drops
+            }
+
+            ['ltrix_admin_token', 'ltrix_admin_role', 'ltrix_token', 'ltrix_role', 'ltrix_view'].forEach(k => localStorage.removeItem(k));
+            isAuthenticated = false;
             adminRole = null;
+            activeUserId = null;
+            globalUsersList = [];
+            currentUserPage = 1;
+
             document.getElementById('admin-app').classList.add('hidden');
             document.getElementById('auth-screen').classList.remove('hidden');
-            showToast('Logged out securely.', 'info');
+
+            if (!silent) {
+                showToast('Logged out securely.', 'info');
+            }
+            isLoggingOut = false;
         }
 
         function showAdminApp() {
@@ -613,7 +651,8 @@
 
                 // Hot Window
                 document.getElementById('hot-force-toggle').checked = data.hotWindow.forceHotWindowOpen;
-                document.getElementById('promo-budget-display').innerText = `$${data.transparency?.verifiedPromotionalBudget?.toFixed(2) || data.settings.verifiedPromotionalBudget.toFixed(2)}`;
+                const promoBudgetVal = Number(data.transparency?.verifiedPromotionalBudget ?? data.settings?.verifiedPromotionalBudget ?? 0);
+                document.getElementById('promo-budget-display').innerText = `$${promoBudgetVal.toFixed(2)}`;
 
                 // Community Settings
                 document.getElementById('set-comm-global').checked = data.settings.communityPopupEnabled;
@@ -621,6 +660,41 @@
                 document.getElementById('set-comm-wa-link').value = data.settings.whatsappLink || '';
                 document.getElementById('set-comm-tg-enabled').checked = data.settings.telegramEnabled;
                 document.getElementById('set-comm-tg-link').value = data.settings.telegramLink || '';
+
+                // Unified Admin Audit Trail (with fallback to manualAuditLogs)
+                const auditContainer = document.getElementById('admin-audit-logs');
+                if (auditContainer) {
+                    if (Array.isArray(data.adminAuditLogs) && data.adminAuditLogs.length > 0) {
+                        auditContainer.innerHTML = data.adminAuditLogs.map(log => `
+                            <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col gap-1">
+                                <div class="flex justify-between items-start gap-2">
+                                    <p class="font-bold text-white">
+                                        <span class="text-indigo-400">[${escapeHtml(log.action)}]</span>
+                                        <span class="text-emerald-400 ml-1">${escapeHtml(log.adminIdentifier)}</span>
+                                        <span class="text-[10px] text-slate-500">(${escapeHtml(log.adminRole)})</span>
+                                    </p>
+                                    <span class="text-[10px] text-slate-500 shrink-0">${escapeHtml(new Date(log.createdAt).toLocaleString())}</span>
+                                </div>
+                                ${log.targetUserId ? `<p class="text-slate-400 text-[11px]">Target: <strong class="text-white">${escapeHtml(log.targetUserId.username || '')}</strong> (${escapeHtml(log.targetUserId.email || '')})</p>` : ''}
+                                <p class="text-slate-300 border-t border-slate-800 pt-1">${escapeHtml(log.details)}</p>
+                            </div>
+                        `).join('');
+                    } else if (Array.isArray(data.manualAuditLogs) && data.manualAuditLogs.length > 0) {
+                        auditContainer.innerHTML = data.manualAuditLogs.map(log => `
+                            <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col gap-1">
+                                <div class="flex justify-between items-start">
+                                    <p class="font-bold text-white">Admin: <span class="text-emerald-400">${escapeHtml(log.adminIdentifier)}</span></p>
+                                    <span class="text-[10px] text-slate-500">${escapeHtml(new Date(log.createdAt).toLocaleString())}</span>
+                                </div>
+                                <p class="text-slate-300">Action: Credited <strong class="text-white">${escapeHtml(log.userId?.username || 'User')}</strong> with <strong class="text-sky-400">$${Number(log.usdAmountCredited || 0).toFixed(2)} USD</strong></p>
+                                <p class="text-slate-400 text-[11px]">Method: ${escapeHtml(log.paymentMethod)} | Ref: ${escapeHtml(log.txidOrReference)}</p>
+                                <p class="text-amber-400 text-[11px] mt-1 border-t border-slate-800 pt-1">Note: ${escapeHtml(log.adminNote)}</p>
+                            </div>
+                        `).join('');
+                    } else {
+                        auditContainer.innerHTML = '<p class="text-slate-500 text-center py-2">No audit logs found.</p>';
+                    }
+                }
 
                 // Pending Deposits
                 document.getElementById('pending-deposits-list').innerHTML = data.deposits.filter(d => ['PENDING', 'PROCESSING'].includes(d.status)).map(d => `
@@ -714,14 +788,19 @@
 
             } catch (err) {
                 showToast(err.message, 'error');
-                if (err.message.includes('token') || err.message.includes('authentication') || err.message.includes('denied')) {
-                    adminLogout();
+                if (
+                    err.message.includes('token') ||
+                    err.message.includes('authentication') ||
+                    err.message.includes('denied') ||
+                    err.message.includes('Session expired')
+                ) {
+                    adminLogout(true);
                 }
             }
         }
 
         function renderUsersList() {
-            const currentAdminRole = adminRole || localStorage.getItem('ltrix_admin_role') || localStorage.getItem('ltrix_role');
+            const currentAdminRole = adminRole;
             const totalUsers = globalUsersList.length;
             const totalPages = Math.ceil(totalUsers / USERS_PER_PAGE) || 1;
 
@@ -877,6 +956,7 @@
             try {
                 const data = await apiCall('/api/admin/payment-settings', 'PUT', payload);
                 showToast(data.message, 'success');
+                loadAdminData();
             } catch (err) {
                 showToast(err.message, 'error');
             }
@@ -892,19 +972,20 @@
                 telegramLink: document.getElementById('set-comm-tg-link').value
             };
 
-            try {
-                const btn = e.target.querySelector('button[type="submit"]');
-                const originalText = btn.innerHTML;
-                btn.innerHTML = 'Saving...';
-                btn.disabled = true;
+            const btn = e.target.querySelector('button[type="submit"]');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = 'Saving...';
+            btn.disabled = true;
 
+            try {
                 const data = await apiCall('/api/admin/community-settings', 'PUT', payload);
                 showToast(data.message, 'success');
-
-                btn.innerHTML = originalText;
-                btn.disabled = false;
+                loadAdminData();
             } catch (err) {
                 showToast(err.message, 'error');
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
             }
         }
 
@@ -912,6 +993,7 @@
             try {
                 await apiCall('/api/admin/hot-window', 'POST', { forceHotWindowOpen: isChecked });
                 showToast(`Hot Window manually ${isChecked ? 'OPENED' : 'CLOSED'}.`, 'info');
+                loadAdminData();
             } catch (err) {
                 showToast(err.message, 'error');
             }
@@ -929,6 +1011,7 @@
                 showToast(err.message, 'error');
             }
         }
+
         async function editPromoBudget() {
             const currentText = document.getElementById('promo-budget-display').innerText.replace(/[^0-9.]/g, '');
             const newBudget = await customPrompt('Update Promotional Budget', `Current Weekly Rewards Promo Budget: $${currentText}. Enter new budget amount (USD):`);

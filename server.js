@@ -11,13 +11,172 @@ const rateLimit = require('express-rate-limit');
 const path = require('path');
 
 const app = express();
-app.use(express.json());
-app.use(cors());
+
+// ==========================================
+// 0. CORE SECURITY & RUNTIME CONFIGURATION
+// ==========================================
+app.set('trust proxy', 1);
+app.disable('x-powered-by');
+app.use(express.json({ limit: '50kb' }));
+
+if (!process.env.JWT_SECRET || String(process.env.JWT_SECRET).length < 32) {
+    console.warn('SECURITY WARNING: JWT_SECRET should be set in .env and be at least 32 characters long.');
+}
+if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) {
+    console.warn('SECURITY WARNING: ADMIN_USERNAME and/or ADMIN_PASSWORD are not set in .env. SuperAdmin login is disabled until both are configured.');
+}
+
+const AUTH_COOKIE_NAME = 'ltrix_session';
+
+const allowedOriginsEnv = String(process.env.ALLOWED_ORIGINS || '')
+    .split(',')
+    .map(s => s.trim().toLowerCase())
+    .filter(Boolean);
+
+function isOriginAllowed(origin, req) {
+    if (!origin) return true;
+    try {
+        const parsed = new URL(origin);
+        const reqHost = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+            .split(',')[0]
+            .trim()
+            .toLowerCase();
+        if (reqHost && parsed.host.toLowerCase() === reqHost) {
+            return true;
+        }
+        if (allowedOriginsEnv.includes(parsed.origin.toLowerCase())) {
+            return true;
+        }
+    } catch (_) {
+        return false;
+    }
+    return false;
+}
+
+function isSecureRequest(req) {
+    const host = String(req.headers['x-forwarded-host'] || req.headers.host || '')
+        .split(',')[0]
+        .trim()
+        .toLowerCase();
+    const isLocalhost =
+        host === 'localhost' ||
+        host.startsWith('localhost:') ||
+        host === '127.0.0.1' ||
+        host.startsWith('127.0.0.1:');
+    if (isLocalhost) return Boolean(req.secure);
+    return Boolean(
+        req.secure ||
+        String(req.headers['x-forwarded-proto'] || '').split(',')[0].trim() === 'https' ||
+        process.env.NODE_ENV === 'production'
+    );
+}
+
+// HTTP Security Headers (Zero external dependency equivalent of Helmet)
+app.use((req, res, next) => {
+    res.setHeader('X-Content-Type-Options', 'nosniff');
+    res.setHeader('X-Frame-Options', 'DENY');
+    res.setHeader('Referrer-Policy', 'strict-origin-when-cross-origin');
+    res.setHeader('Permissions-Policy', 'camera=(), microphone=(), geolocation=(), payment=()');
+    res.setHeader('Cross-Origin-Opener-Policy', 'same-origin');
+    res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
+    res.setHeader(
+        'Content-Security-Policy',
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+    );
+    if (isSecureRequest(req)) {
+        res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
+    }
+    next();
+});
+
+// Locked-down CORS (Same-Origin + explicit ALLOWED_ORIGINS allowlist)
+app.use(cors((req, callback) => {
+    const origin = req.headers.origin;
+    if (isOriginAllowed(origin, req)) {
+        callback(null, { origin: origin || true, credentials: true });
+    } else {
+        callback(null, { origin: false });
+    }
+}));
+
+// Recursive NoSQL operator & prototype-pollution sanitizer
+function sanitizeObject(value) {
+    if (!value || typeof value !== 'object') return value;
+    if (Array.isArray(value)) {
+        for (let i = 0; i < value.length; i++) {
+            sanitizeObject(value[i]);
+        }
+        return value;
+    }
+    for (const key of Object.keys(value)) {
+        if (key.startsWith('$') || key.includes('.') || key === '__proto__' || key === 'constructor' || key === 'prototype') {
+            delete value[key];
+            continue;
+        }
+        sanitizeObject(value[key]);
+    }
+    return value;
+}
+
+app.use((req, res, next) => {
+    if (req.body && typeof req.body === 'object') sanitizeObject(req.body);
+    if (req.query && typeof req.query === 'object') sanitizeObject(req.query);
+    if (req.params && typeof req.params === 'object') sanitizeObject(req.params);
+    next();
+});
+
+// CSRF Defense-in-Depth for state-changing API requests
+app.use('/api', (req, res, next) => {
+    const method = req.method.toUpperCase();
+    if (method === 'GET' || method === 'HEAD' || method === 'OPTIONS') {
+        return next();
+    }
+
+    const origin = req.headers.origin;
+    if (origin && !isOriginAllowed(origin, req)) {
+        return res.status(403).json({ error: 'Cross-origin request blocked.' });
+    }
+
+    if (!origin && req.headers.referer) {
+        try {
+            const refOrigin = new URL(req.headers.referer).origin;
+            if (!isOriginAllowed(refOrigin, req)) {
+                return res.status(403).json({ error: 'Cross-origin request blocked.' });
+            }
+        } catch (_) {
+            return res.status(403).json({ error: 'Invalid request referer.' });
+        }
+    }
+
+    const xRequestedWith = String(req.headers['x-requested-with'] || '');
+    const contentType = String(req.headers['content-type'] || '').toLowerCase();
+    if (xRequestedWith !== 'XMLHttpRequest' && !contentType.includes('application/json')) {
+        return res.status(403).json({ error: 'Invalid request headers.' });
+    }
+
+    next();
+});
+
 app.use(express.static(path.join(__dirname, 'public')));
 
 // ==========================================
-// PRECISION ARITHMETIC & BLOCKCHAIN CONSTANTS
+// UTILITY, COOKIE, CRYPTO & TRANSACTION HELPERS
 // ==========================================
+class HttpError extends Error {
+    constructor(status, message) {
+        super(message);
+        this.status = status;
+    }
+}
+
+function handleRouteError(res, err, context = 'API') {
+    if (err instanceof HttpError) {
+        return res.status(err.status).json({ error: err.message });
+    }
+    console.error(`[${context}] Error:`, err);
+    return res.status(500).json({ error: 'An internal server error occurred. Please try again.' });
+}
+
 function round2(n) {
     return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
@@ -28,6 +187,183 @@ function round3(n) {
 
 function isValidBep20Address(addr) {
     return /^0x[a-fA-F0-9]{40}$/.test(String(addr || '').trim());
+}
+
+function isValidObjectId(id) {
+    return mongoose.Types.ObjectId.isValid(id);
+}
+
+function escapeRegex(str) {
+    return String(str || '').replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
+
+function escapeHtml(str) {
+    return String(str ?? '')
+        .replace(/&/g, '&amp;')
+        .replace(/</g, '&lt;')
+        .replace(/>/g, '&gt;')
+        .replace(/"/g, '&quot;')
+        .replace(/'/g, '&#39;');
+}
+
+function validateHttpsUrl(rawUrl, required) {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) {
+        if (required) throw new HttpError(400, 'Enabled community link must be a valid https:// URL.');
+        return '';
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch (_) {
+        throw new HttpError(400, 'Invalid community link URL format. Must start with https://');
+    }
+    if (parsed.protocol !== 'https:') {
+        throw new HttpError(400, 'Community links must use the https:// protocol.');
+    }
+    return parsed.toString();
+}
+
+function safeCompare(a, b) {
+    const hashA = crypto.createHash('sha256').update(String(a || ''), 'utf8').digest();
+    const hashB = crypto.createHash('sha256').update(String(b || ''), 'utf8').digest();
+    return crypto.timingSafeEqual(hashA, hashB);
+}
+
+function getSuperAdminPasswordSig() {
+    return crypto
+        .createHash('sha256')
+        .update(String(process.env.ADMIN_PASSWORD || ''), 'utf8')
+        .digest('hex')
+        .slice(0, 16);
+}
+
+function parseCookies(req) {
+    const header = req.headers.cookie;
+    const cookies = Object.create(null);
+    if (!header) return cookies;
+    const pairs = header.split(';');
+    for (const pair of pairs) {
+        const idx = pair.indexOf('=');
+        if (idx <= 0) continue;
+        const name = pair.slice(0, idx).trim();
+        const rawVal = pair.slice(idx + 1).trim();
+        try {
+            cookies[name] = decodeURIComponent(rawVal);
+        } catch (_) {
+            cookies[name] = rawVal;
+        }
+    }
+    return cookies;
+}
+
+function setAuthCookie(req, res, token, maxAgeSeconds) {
+    const parts = [
+        `${AUTH_COOKIE_NAME}=${encodeURIComponent(token)}`,
+        'HttpOnly',
+        'SameSite=Strict',
+        'Path=/',
+        `Max-Age=${maxAgeSeconds}`
+    ];
+    if (isSecureRequest(req)) {
+        parts.push('Secure');
+    }
+    res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function clearAuthCookie(req, res) {
+    const parts = [
+        `${AUTH_COOKIE_NAME}=`,
+        'HttpOnly',
+        'SameSite=Strict',
+        'Path=/',
+        'Max-Age=0',
+        'Expires=Thu, 01 Jan 1970 00:00:00 GMT'
+    ];
+    if (isSecureRequest(req)) {
+        parts.push('Secure');
+    }
+    res.setHeader('Set-Cookie', parts.join('; '));
+}
+
+function extractAuthToken(req) {
+    const cookies = parseCookies(req);
+    return cookies[AUTH_COOKIE_NAME] || null;
+}
+
+function signAuthJwt(payload, expiresIn) {
+    return jwt.sign(payload, process.env.JWT_SECRET, {
+        algorithm: 'HS256',
+        expiresIn
+    });
+}
+
+function verifyAuthJwt(token) {
+    return jwt.verify(token, process.env.JWT_SECRET, {
+        algorithms: ['HS256']
+    });
+}
+
+function formatWeiToUsdt(weiBigInt) {
+    const whole = weiBigInt / (10n ** 18n);
+    const frac = (weiBigInt % (10n ** 18n)).toString().padStart(18, '0').replace(/0+$/, '');
+    if (!frac) return `${whole}.000`;
+    return `${whole}.${frac.length < 3 ? frac.padEnd(3, '0') : frac}`;
+}
+
+function buildBalanceIncPipeline(delta, extraSet = {}) {
+    return [
+        {
+            $set: {
+                availableBalance: {
+                    $round: [
+                        { $add: [{ $ifNull: ['$availableBalance', 0] }, delta] },
+                        3
+                    ]
+                },
+                ...extraSet
+            }
+        }
+    ];
+}
+
+function withSession(session, extra = {}) {
+    return session ? { ...extra, session } : extra;
+}
+
+async function createDoc(Model, doc, session = null) {
+    if (session) {
+        const [created] = await Model.create([doc], { session });
+        return created;
+    }
+    return await Model.create(doc);
+}
+
+async function runWithTransaction(workFn) {
+    const session = await mongoose.startSession();
+    try {
+        let result;
+        await session.withTransaction(async () => {
+            result = await workFn(session);
+        });
+        return result;
+    } catch (err) {
+        if (err instanceof HttpError) {
+            throw err;
+        }
+        const msg = String(err && err.message ? err.message : '');
+        const isStandaloneUnsupported =
+            err &&
+            (err.code === 20 ||
+                err.codeName === 'IllegalOperation' ||
+                msg.includes('Transaction numbers are only allowed on a replica set'));
+        if (isStandaloneUnsupported) {
+            return await workFn(null);
+        }
+        throw err;
+    } finally {
+        await session.endSession();
+    }
 }
 
 const USDT_CONTRACT_BEP20 = '0x55d398326f99059ff775485246999027b3197955';
@@ -63,7 +399,11 @@ async function rpcCallWithFallback(rpcUrls, method, params) {
     throw new Error(lastErr ? lastErr.message : 'Blockchain RPC unreachable');
 }
 
-async function verifyBep20UsdtDeposit({ txid, platformAddress, requiredConfirmations }) {
+async function verifyBep20UsdtDeposit({ txid, platformAddress, requiredConfirmations, expectedAmount, minTimestampSec }) {
+    if (!isValidBep20Address(platformAddress)) {
+        throw new Error('Platform USDT (BEP20) receiving address is not configured properly.');
+    }
+
     const receipt = await rpcCallWithFallback(BSC_RPC_URLS, 'eth_getTransactionReceipt', [txid]);
     if (!receipt) {
         throw new Error('Transaction not found on BNB Smart Chain (BEP20) yet. Please wait a moment and try again.');
@@ -72,7 +412,15 @@ async function verifyBep20UsdtDeposit({ txid, platformAddress, requiredConfirmat
         throw new Error('Transaction failed on the blockchain.');
     }
 
-    const latestBlockHex = await rpcCallWithFallback(BSC_RPC_URLS, 'eth_blockNumber', []);
+    const [latestBlockHex, txBlockObj] = await Promise.all([
+        rpcCallWithFallback(BSC_RPC_URLS, 'eth_blockNumber', []),
+        rpcCallWithFallback(BSC_RPC_URLS, 'eth_getBlockByNumber', [receipt.blockNumber, false])
+    ]);
+
+    if (!txBlockObj || !txBlockObj.timestamp) {
+        throw new Error('Unable to verify transaction block timestamp on BNB Smart Chain. Please try again.');
+    }
+
     const latestBlock = parseInt(latestBlockHex, 16);
     const txBlock = parseInt(receipt.blockNumber, 16);
     const confirmations = Math.max(0, latestBlock - txBlock + 1);
@@ -81,23 +429,75 @@ async function verifyBep20UsdtDeposit({ txid, platformAddress, requiredConfirmat
         throw new Error(`Transaction requires ${requiredConfirmations} confirmations on BEP20. Currently has ${confirmations}.`);
     }
 
+    const txTimestampSec = parseInt(txBlockObj.timestamp, 16);
+    if (!Number.isFinite(txTimestampSec) || txTimestampSec < minTimestampSec) {
+        throw new Error('This blockchain transaction predates your current deposit request and cannot be claimed.');
+    }
+
     const normalizedPlatform = String(platformAddress).trim().toLowerCase().replace(/^0x/, '').padStart(64, '0');
-    const matchingLog = (receipt.logs || []).find(log => {
+    const matchingLogs = (receipt.logs || []).filter(log => {
         const isUsdtContract = String(log.address || '').toLowerCase() === USDT_CONTRACT_BEP20;
         const isTransfer = Array.isArray(log.topics) && String(log.topics[0] || '').toLowerCase() === ERC20_TRANSFER_TOPIC;
         const toTopic = Array.isArray(log.topics) && log.topics[2] ? String(log.topics[2]).toLowerCase().replace(/^0x/, '') : '';
         return isUsdtContract && isTransfer && toTopic === normalizedPlatform;
     });
 
-    if (!matchingLog) {
+    if (matchingLogs.length === 0) {
         throw new Error('No valid USDT (BEP20) transfer to the configured platform wallet address was found in this transaction.');
     }
 
-    const rawWei = BigInt(matchingLog.data);
-    const divisorFor3Decimals = 10n ** 15n;
-    const millUnits = Number(rawWei / divisorFor3Decimals);
-    return round3(millUnits / 1000);
+    let totalRawWei = 0n;
+    for (const log of matchingLogs) {
+        totalRawWei += BigInt(log.data);
+    }
+
+    const roundedExpected = round3(expectedAmount);
+    const expectedWei = BigInt(Math.round(roundedExpected * 1000)) * (10n ** 15n);
+
+    if (totalRawWei !== expectedWei) {
+        const receivedDisplay = formatWeiToUsdt(totalRawWei);
+        throw new Error(
+            `Exact Decimal Mismatch! Your request required EXACTLY ${roundedExpected.toFixed(3)} USDT, but the blockchain transfer was ${receivedDisplay} USDT. Please contact support or ask Admin for a Manual Credit with your TXID.`
+        );
+    }
+
+    return roundedExpected;
 }
+
+// ==========================================
+// RATE LIMITERS (Proxy-Aware via trust proxy)
+// ==========================================
+const apiGeneralLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 300,
+    message: { error: 'Too many requests. Please slow down and try again shortly.' },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
+const registerLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 5,
+    message: { error: 'Too many accounts created from this IP. Please try again in an hour.' },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
+const loginLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    message: { error: 'Too many login attempts. Please try again in 15 minutes.' },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
+const passwordResetLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 5,
+    message: { error: 'Too many password reset attempts. Please try again in 15 minutes.' },
+    standardHeaders: true,
+    legacyHeaders: false
+});
 
 const usdtRequestLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
@@ -106,18 +506,40 @@ const usdtRequestLimiter = rateLimit({
         error: 'Too many deposit requests generated. Please pay the exact amount shown on your current pending request, or wait an hour.'
     },
     standardHeaders: true,
-    legacyHeaders: false,
-    validate: { trustProxy: false }
+    legacyHeaders: false
 });
 
-const passwordResetLimiter = rateLimit({
-    windowMs: 15 * 60 * 1000,
-    max: 5,
-    message: { error: 'Too many password reset attempts. Please try again in 15 minutes.' },
+const usdtCancelLimiter = rateLimit({
+    windowMs: 60 * 60 * 1000,
+    max: 15,
+    message: {
+        error: 'Too many deposit cancellation requests. Please try again later.'
+    },
     standardHeaders: true,
-    legacyHeaders: false,
-    validate: { trustProxy: false }
+    legacyHeaders: false
 });
+
+const usdtVerifyLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    message: {
+        error: 'Too many TXID verification attempts. Please wait 15 minutes and try again.'
+    },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
+const financialActionLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 30,
+    message: {
+        error: 'Too many wallet or package actions. Please wait a few minutes and try again.'
+    },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
+app.use('/api', apiGeneralLimiter);
 
 async function sendResendEmail({ to, subject, html }) {
     const apiKey = process.env.RESEND_API_KEY;
@@ -159,6 +581,7 @@ const userSchema = new mongoose.Schema({
     email: { type: String, required: true, unique: true, lowercase: true },
     phone: { type: String, default: '' },
     passwordHash: { type: String, required: true },
+    tokenVersion: { type: Number, default: 0 },
     referralCode: { type: String, unique: true },
     referredBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
     role: { type: String, enum: ['USER', 'ADMIN', 'SUPERADMIN'], default: 'USER' },
@@ -169,6 +592,7 @@ const userSchema = new mongoose.Schema({
     usdtWithdrawalAddress: { type: String, default: '' },
     resetPasswordOtpHash: { type: String, default: null },
     resetPasswordExpires: { type: Date, default: null },
+    resetPasswordAttempts: { type: Number, default: 0 },
     createdAt: { type: Date, default: Date.now }
 });
 
@@ -232,6 +656,7 @@ const activePackageSchema = new mongoose.Schema({
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     planId: { type: mongoose.Schema.Types.ObjectId, ref: 'PackagePlan', required: true },
     category: { type: String, enum: ['STANDARD', 'HOT'], default: 'STANDARD' },
+    purchaseSlotIndex: { type: Number },
     price: Number,
     dailyIncome: Number,
     durationDays: Number,
@@ -241,6 +666,14 @@ const activePackageSchema = new mongoose.Schema({
     status: { type: String, enum: ['ACTIVE', 'COMPLETED'], default: 'ACTIVE' },
     purchasedAt: { type: Date, default: Date.now }
 });
+activePackageSchema.index(
+    { userId: 1, planId: 1, purchaseSlotIndex: 1 },
+    {
+        name: 'unique_user_plan_slot',
+        unique: true,
+        partialFilterExpression: { purchaseSlotIndex: { $type: 'number' } }
+    }
+);
 
 const transactionSchema = new mongoose.Schema({
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -257,8 +690,10 @@ const transactionSchema = new mongoose.Schema({
     paymentMethod: { type: String, enum: ['USDT_BEP20', 'NGN_BANK', 'MANUAL_ADMIN', 'WALLET'], default: 'WALLET' },
     paymentCurrency: { type: String, enum: ['USD', 'USDT', 'NGN'], default: 'USD' },
     usdtNetwork: { type: String, default: '' },
+    expectedPlatformAddress: { type: String, default: '' },
     withdrawalAddress: { type: String, default: '' },
     withdrawalNetwork: { type: String, default: 'BEP20' },
+    withdrawalDayKey: { type: String },
     isUsdtDeposit: { type: Boolean, default: false, index: true },
     isNairaDeposit: { type: Boolean, default: false, index: true },
     nairaRequestedAmount: { type: Number, default: 0 },
@@ -284,6 +719,54 @@ const transactionSchema = new mongoose.Schema({
     adminNote: { type: String, default: '' },
     createdAt: { type: Date, default: Date.now }
 });
+transactionSchema.index(
+    { txid: 1, isUsdtDeposit: 1 },
+    {
+        name: 'unique_usdt_deposit_txid',
+        unique: true,
+        partialFilterExpression: {
+            type: 'DEPOSIT',
+            isUsdtDeposit: true,
+            txid: { $type: 'string' }
+        }
+    }
+);
+transactionSchema.index(
+    { userId: 1, isUsdtDeposit: 1, status: 1 },
+    {
+        name: 'unique_pending_usdt_per_user',
+        unique: true,
+        partialFilterExpression: {
+            type: 'DEPOSIT',
+            isUsdtDeposit: true,
+            status: 'PENDING'
+        }
+    }
+);
+transactionSchema.index(
+    { adjustedAmount: 1, isUsdtDeposit: 1, status: 1 },
+    {
+        name: 'unique_pending_usdt_amount',
+        unique: true,
+        partialFilterExpression: {
+            type: 'DEPOSIT',
+            isUsdtDeposit: true,
+            status: 'PENDING'
+        }
+    }
+);
+transactionSchema.index(
+    { userId: 1, withdrawalDayKey: 1 },
+    {
+        name: 'unique_daily_withdrawal_per_user',
+        unique: true,
+        partialFilterExpression: {
+            type: 'WITHDRAWAL',
+            status: { $in: ['PENDING', 'PROCESSING', 'COMPLETED'] },
+            withdrawalDayKey: { $type: 'string' }
+        }
+    }
+);
 
 const manualCreditAuditSchema = new mongoose.Schema({
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
@@ -296,6 +779,16 @@ const manualCreditAuditSchema = new mongoose.Schema({
     adminIdentifier: { type: String, required: true },
     adminNote: { type: String, required: true },
     createdAt: { type: Date, default: Date.now }
+});
+
+const adminAuditLogSchema = new mongoose.Schema({
+    adminIdentifier: { type: String, required: true },
+    adminRole: { type: String, required: true },
+    action: { type: String, required: true, index: true },
+    targetUserId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    details: { type: String, required: true },
+    ipAddress: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now, index: true }
 });
 
 const notificationSchema = new mongoose.Schema({
@@ -324,8 +817,28 @@ const WeeklyClaim = mongoose.model('WeeklyClaim', weeklyClaimSchema);
 const ActivePackage = mongoose.model('ActivePackage', activePackageSchema);
 const Transaction = mongoose.model('Transaction', transactionSchema);
 const ManualCreditAudit = mongoose.model('ManualCreditAudit', manualCreditAuditSchema);
+const AdminAuditLog = mongoose.model('AdminAuditLog', adminAuditLogSchema);
 const Notification = mongoose.model('Notification', notificationSchema);
 const Ticket = mongoose.model('Ticket', ticketSchema);
+
+async function logAdminAction(req, { action, targetUserId = null, details }, session = null) {
+    try {
+        await createDoc(
+            AdminAuditLog,
+            {
+                adminIdentifier: req.adminUsername || 'ADMIN',
+                adminRole: req.role || 'ADMIN',
+                action,
+                targetUserId,
+                details: String(details || '').slice(0, 1000),
+                ipAddress: String(req.ip || '')
+            },
+            session
+        );
+    } catch (err) {
+        console.error('Failed to write AdminAuditLog:', err);
+    }
+}
 
 // ==========================================
 // 2. SEED & SYNC PACKAGES & SETTINGS
@@ -337,7 +850,11 @@ async function migrateUserRoles() {
             { role: { $exists: false } },
             { $set: { role: 'USER', status: 'ACTIVE' } }
         );
-        console.log('User roles and statuses migrated successfully.');
+        await User.updateMany(
+            { tokenVersion: { $exists: false } },
+            { $set: { tokenVersion: 0 } }
+        );
+        console.log('User roles, statuses, and token versions migrated successfully.');
     } catch (err) {
         console.error('Migration error:', err);
     }
@@ -498,7 +1015,6 @@ function getCurrentWeekContext() {
     const startOfWeek = new Date(Date.UTC(now.getUTCFullYear(), now.getUTCMonth(), now.getUTCDate() + diffToMonday, 0, 0, 0));
     const endOfWeek = new Date(startOfWeek.getTime() + 7 * 24 * 60 * 60 * 1000 - 1);
 
-    // Calculate week number from startOfWeek (Monday) so weekKey never rolls over early on Sunday
     const oneJan = new Date(Date.UTC(startOfWeek.getUTCFullYear(), 0, 1));
     const weekNumber = Math.ceil((((startOfWeek - oneJan) / 86400000) + oneJan.getUTCDay() + 1) / 7);
     const weekKey = `${startOfWeek.getUTCFullYear()}-W${String(weekNumber).padStart(2, '0')}`;
@@ -529,47 +1045,60 @@ async function getHotWindowStatus() {
 }
 
 // ==========================================
-// 3. AUTHENTICATION MIDDLEWARE
+// 3. AUTHENTICATION MIDDLEWARE (HttpOnly Cookies + tokenVersion)
 // ==========================================
 async function auth(req, res, next) {
-    const header = req.headers.authorization;
-    if (!header) return res.status(401).json({ error: 'Authentication required' });
-    const token = header.split(' ')[1];
+    const token = extractAuthToken(req);
+    if (!token) return res.status(401).json({ error: 'Authentication required' });
     try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        const decoded = verifyAuthJwt(token);
 
-        // Explicitly reject SUPERADMIN tokens from member APIs
         if (decoded.role === 'SUPERADMIN' || !decoded.userId) {
             return res.status(403).json({ error: 'Admin account cannot access member dashboard' });
         }
 
         const user = await User.findById(decoded.userId);
-        if (!user) return res.status(401).json({ error: 'User not found' });
+        if (!user) {
+            clearAuthCookie(req, res);
+            return res.status(401).json({ error: 'User not found' });
+        }
 
-        // SUSPENDED users are blocked entirely
         if (user.status === 'SUSPENDED') {
+            clearAuthCookie(req, res);
             return res.status(403).json({ error: 'Your account has been suspended.' });
         }
 
-        // LOCKED users can login/use platform, but specific routes (like withdrawals) will block them
+        const expectedVersion = user.tokenVersion || 0;
+        if ((decoded.tv ?? 0) !== expectedVersion) {
+            clearAuthCookie(req, res);
+            return res.status(401).json({ error: 'Session expired. Please log in again.' });
+        }
 
-        req.userId = decoded.userId;
+        req.userId = user._id;
         req.role = user.role;
         next();
-    } catch (err) {
+    } catch (_) {
+        clearAuthCookie(req, res);
         return res.status(401).json({ error: 'Invalid or expired token' });
     }
 }
 
 async function adminAuth(req, res, next) {
-    const header = req.headers.authorization;
-    if (!header) return res.status(401).json({ error: 'Admin authentication required' });
-    const token = header.split(' ')[1];
+    const token = extractAuthToken(req);
+    if (!token) return res.status(401).json({ error: 'Admin authentication required' });
     try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        const decoded = verifyAuthJwt(token);
 
         if (decoded.role === 'SUPERADMIN') {
-            req.adminPhone = decoded.adminPhone || 'classic84';
+            if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) {
+                clearAuthCookie(req, res);
+                return res.status(401).json({ error: 'Invalid or expired admin token' });
+            }
+            if (!decoded.pwdSig || !safeCompare(decoded.pwdSig, getSuperAdminPasswordSig())) {
+                clearAuthCookie(req, res);
+                return res.status(401).json({ error: 'Admin session expired. Please log in again.' });
+            }
+            req.adminUsername = decoded.adminUsername || process.env.ADMIN_USERNAME;
             req.role = 'SUPERADMIN';
             return next();
         }
@@ -583,27 +1112,43 @@ async function adminAuth(req, res, next) {
             return res.status(403).json({ error: 'Admin access denied' });
         }
 
+        const expectedVersion = user.tokenVersion || 0;
+        if ((decoded.tv ?? 0) !== expectedVersion) {
+            clearAuthCookie(req, res);
+            return res.status(401).json({ error: 'Session expired. Please log in again.' });
+        }
+
         req.userId = user._id;
-        req.adminPhone = user.username || user.email || 'classic84';
+        req.adminUsername = user.username || user.email || 'ADMIN';
         req.role = user.role;
         next();
-    } catch (err) {
+    } catch (_) {
+        clearAuthCookie(req, res);
         return res.status(401).json({ error: 'Invalid or expired admin token' });
     }
 }
 
 function superAdminAuth(req, res, next) {
-    const header = req.headers.authorization;
-    if (!header) return res.status(401).json({ error: 'Super Admin authentication required' });
-    const token = header.split(' ')[1];
+    const token = extractAuthToken(req);
+    if (!token) return res.status(401).json({ error: 'Super Admin authentication required' });
     try {
-        const decoded = jwt.verify(token, process.env.JWT_SECRET);
+        const decoded = verifyAuthJwt(token);
         if (decoded.role !== 'SUPERADMIN') {
             return res.status(403).json({ error: 'Super Admin access denied' });
         }
-        req.adminPhone = decoded.adminPhone || 'classic84';
+        if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) {
+            clearAuthCookie(req, res);
+            return res.status(401).json({ error: 'Invalid or expired admin token' });
+        }
+        if (!decoded.pwdSig || !safeCompare(decoded.pwdSig, getSuperAdminPasswordSig())) {
+            clearAuthCookie(req, res);
+            return res.status(401).json({ error: 'Admin session expired. Please log in again.' });
+        }
+        req.adminUsername = decoded.adminUsername || process.env.ADMIN_USERNAME;
+        req.role = 'SUPERADMIN';
         next();
-    } catch (err) {
+    } catch (_) {
+        clearAuthCookie(req, res);
         return res.status(401).json({ error: 'Invalid or expired admin token' });
     }
 }
@@ -612,7 +1157,60 @@ function superAdminAuth(req, res, next) {
 // 4. UNIFIED AUTH & MEMBER API ROUTES
 // ==========================================
 
-app.post('/api/auth/register', async (req, res) => {
+app.get('/api/auth/session', async (req, res) => {
+    const token = extractAuthToken(req);
+    if (!token) {
+        return res.json({ authenticated: false });
+    }
+
+    try {
+        const decoded = verifyAuthJwt(token);
+
+        if (decoded.role === 'SUPERADMIN') {
+            if (
+                !process.env.ADMIN_USERNAME ||
+                !process.env.ADMIN_PASSWORD ||
+                !decoded.pwdSig ||
+                !safeCompare(decoded.pwdSig, getSuperAdminPasswordSig())
+            ) {
+                clearAuthCookie(req, res);
+                return res.json({ authenticated: false });
+            }
+            return res.json({
+                authenticated: true,
+                role: 'SUPERADMIN',
+                username: decoded.adminUsername || process.env.ADMIN_USERNAME
+            });
+        }
+
+        if (!decoded.userId) {
+            clearAuthCookie(req, res);
+            return res.json({ authenticated: false });
+        }
+
+        const user = await User.findById(decoded.userId).select('username role status tokenVersion');
+        if (!user || user.status === 'SUSPENDED' || (decoded.tv ?? 0) !== (user.tokenVersion || 0)) {
+            clearAuthCookie(req, res);
+            return res.json({ authenticated: false });
+        }
+
+        return res.json({
+            authenticated: true,
+            role: user.role,
+            username: user.username
+        });
+    } catch (_) {
+        clearAuthCookie(req, res);
+        return res.json({ authenticated: false });
+    }
+});
+
+app.post('/api/auth/logout', (req, res) => {
+    clearAuthCookie(req, res);
+    res.json({ message: 'Logged out successfully.' });
+});
+
+app.post('/api/auth/register', registerLimiter, async (req, res) => {
     try {
         const { username, email, phone, password, referralCode } = req.body;
         if (!username || !email || !password) {
@@ -631,8 +1229,13 @@ app.post('/api/auth/register', async (req, res) => {
             return res.status(400).json({ error: 'Please provide a valid email address.' });
         }
 
-        const expectedAdmin = (process.env.ADMIN_PHONE || 'classic84').toLowerCase();
-        if (cleanUsername.toLowerCase() === expectedAdmin || cleanEmail === expectedAdmin) {
+        const rawPassword = String(password);
+        if (rawPassword.length < 8 || rawPassword.length > 128) {
+            return res.status(400).json({ error: 'Password must be between 8 and 128 characters long.' });
+        }
+
+        const expectedAdmin = String(process.env.ADMIN_USERNAME || '').trim().toLowerCase();
+        if (expectedAdmin && (cleanUsername.toLowerCase() === expectedAdmin || cleanEmail === expectedAdmin)) {
             return res.status(400).json({ error: 'This identifier is reserved' });
         }
 
@@ -643,18 +1246,19 @@ app.post('/api/auth/register', async (req, res) => {
 
         let referrer = null;
         if (referralCode) {
-            referrer = await User.findOne({ referralCode: referralCode.trim().toUpperCase() });
+            referrer = await User.findOne({ referralCode: String(referralCode).trim().toUpperCase() });
         }
 
-        const passwordHash = await bcrypt.hash(password, 10);
+        const passwordHash = await bcrypt.hash(rawPassword, 12);
         const cleanUser = cleanUsername.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
-        const myRefCode = `LTRIX-${cleanUser}${Math.floor(100 + Math.random() * 900)}`;
+        const myRefCode = `LTRIX-${cleanUser}${crypto.randomInt(100, 1000)}`;
 
         const user = await User.create({
             username: cleanUsername,
             email: cleanEmail,
-            phone: phone ? String(phone).trim() : '',
+            phone: phone ? String(phone).trim().slice(0, 30) : '',
             passwordHash,
+            tokenVersion: 0,
             referralCode: myRefCode,
             referredBy: referrer ? referrer._id : null,
             role: 'USER',
@@ -675,31 +1279,44 @@ app.post('/api/auth/register', async (req, res) => {
             });
         }
 
-        const token = jwt.sign({ userId: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '7d' });
-        res.json({ token, role: user.role, username: user.username });
+        const token = signAuthJwt({ userId: user._id, role: user.role, tv: user.tokenVersion }, '7d');
+        setAuthCookie(req, res, token, 7 * 24 * 60 * 60);
+        res.json({ role: user.role, username: user.username });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        if (err && err.code === 11000) {
+            return res.status(400).json({ error: 'Username or email already in use' });
+        }
+        return handleRouteError(res, err, 'REGISTER');
     }
 });
 
-app.post('/api/auth/login', async (req, res) => {
+app.post('/api/auth/login', loginLimiter, async (req, res) => {
     try {
         const { identifier, email, password } = req.body;
-        const loginInput = (identifier || email || '').trim();
+        const loginInput = String(identifier || email || '').trim();
         if (!loginInput || !password) {
             return res.status(400).json({ error: 'Login ID/Email and password are required' });
         }
 
-        const expectedAdminPhone = process.env.ADMIN_PHONE || 'classic84';
-        const expectedAdminPassword = process.env.ADMIN_PASSWORD || 'All@star26';
+        const expectedAdminUsername = process.env.ADMIN_USERNAME ? String(process.env.ADMIN_USERNAME).trim() : '';
+        const expectedAdminPassword = process.env.ADMIN_PASSWORD ? String(process.env.ADMIN_PASSWORD) : '';
 
-        if (loginInput === expectedAdminPhone && password === expectedAdminPassword) {
-            const token = jwt.sign(
-                { role: 'SUPERADMIN', adminPhone: expectedAdminPhone },
-                process.env.JWT_SECRET,
-                { expiresIn: '12h' }
+        if (
+            expectedAdminUsername &&
+            expectedAdminPassword &&
+            safeCompare(loginInput, expectedAdminUsername) &&
+            safeCompare(String(password), expectedAdminPassword)
+        ) {
+            const token = signAuthJwt(
+                {
+                    role: 'SUPERADMIN',
+                    adminUsername: expectedAdminUsername,
+                    pwdSig: getSuperAdminPasswordSig()
+                },
+                '12h'
             );
-            return res.json({ token, role: 'SUPERADMIN', username: expectedAdminPhone });
+            setAuthCookie(req, res, token, 12 * 60 * 60);
+            return res.json({ role: 'SUPERADMIN', username: expectedAdminUsername });
         }
 
         const user = await User.findOne({
@@ -712,22 +1329,27 @@ app.post('/api/auth/login', async (req, res) => {
 
         if (!user) return res.status(400).json({ error: 'Invalid credentials' });
 
-        // SUSPENDED users cannot log in
         if (user.status === 'SUSPENDED') {
             return res.status(403).json({ error: 'Your account has been suspended.' });
         }
 
-        const valid = await bcrypt.compare(password, user.passwordHash);
+        const valid = await bcrypt.compare(String(password), user.passwordHash);
         if (!valid) return res.status(400).json({ error: 'Invalid credentials' });
 
-        const token = jwt.sign({ userId: user._id, role: user.role }, process.env.JWT_SECRET, { expiresIn: '7d' });
-        res.json({ token, role: user.role, username: user.username });
+        const token = signAuthJwt(
+            { userId: user._id, role: user.role, tv: user.tokenVersion || 0 },
+            '7d'
+        );
+        setAuthCookie(req, res, token, 7 * 24 * 60 * 60);
+        res.json({ role: user.role, username: user.username });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'LOGIN');
     }
 });
 
 app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => {
+    const genericSuccessMessage = 'If an account matching that Email or Username exists, a 6-digit verification code has been sent to the registered email address.';
+
     try {
         const identifier = String(req.body.identifier || '').trim();
         if (!identifier) {
@@ -741,26 +1363,23 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
             ]
         });
 
-        if (!user) {
-            return res.status(404).json({ error: 'No account found with that Email or Username.' });
+        if (!user || user.status === 'SUSPENDED') {
+            return res.json({ message: genericSuccessMessage });
         }
 
-        if (user.status === 'SUSPENDED') {
-            return res.status(403).json({ error: 'Your account has been suspended.' });
-        }
-
-        // Generate 6-digit OTP valid for 15 minutes
-        const otp = String(Math.floor(100000 + Math.random() * 900000));
+        const otp = String(crypto.randomInt(100000, 1000000));
         const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
 
         user.resetPasswordOtpHash = otpHash;
         user.resetPasswordExpires = new Date(Date.now() + 15 * 60 * 1000);
+        user.resetPasswordAttempts = 0;
         await user.save();
 
+        const safeUsername = escapeHtml(user.username);
         const emailHtml = `
             <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #0f172a; color: #f8fafc; padding: 24px; border-radius: 12px; border: 1px solid #1e293b;">
                 <h2 style="color: #34d399; margin-top: 0;">💎 LTRIX Password Reset</h2>
-                <p style="color: #cbd5e1; font-size: 14px;">Hello <strong>${user.username}</strong>,</p>
+                <p style="color: #cbd5e1; font-size: 14px;">Hello <strong>${safeUsername}</strong>,</p>
                 <p style="color: #cbd5e1; font-size: 14px;">Use the 6-digit verification code below to reset your LTRIX account password. This code expires in <strong>15 minutes</strong>:</p>
                 <div style="background: #020617; border: 1px solid #10b981; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
                     <span style="font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #34d399; font-family: monospace;">${otp}</span>
@@ -775,17 +1394,11 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
             html: emailHtml
         });
 
-        const [localPart, domainPart] = user.email.split('@');
-        const maskedEmail = `${localPart.slice(0, 2)}***@${domainPart}`;
-
-        res.json({
-            message: `A 6-digit reset code has been sent to ${maskedEmail}.`,
-            email: user.email
-        });
+        return res.json({ message: genericSuccessMessage });
     } catch (err) {
         console.error('Forgot Password Error:', err.response?.data || err.message);
-        res.status(500).json({
-            error: err.response?.data?.message || 'Failed to send reset email. Please verify your Resend sender configuration.'
+        return res.status(500).json({
+            error: 'Unable to send reset email right now. Please try again later.'
         });
     }
 });
@@ -800,18 +1413,16 @@ app.post('/api/auth/reset-password', passwordResetLimiter, async (req, res) => {
             return res.status(400).json({ error: 'All fields (Account, 6-digit OTP, and New Password) are required.' });
         }
 
-        if (newPassword.length < 6) {
-            return res.status(400).json({ error: 'New password must be at least 6 characters long.' });
+        if (newPassword.length < 8 || newPassword.length > 128) {
+            return res.status(400).json({ error: 'New password must be between 8 and 128 characters long.' });
         }
-
-        const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
 
         const user = await User.findOne({
             $or: [
                 { email: identifier.toLowerCase() },
                 { username: identifier }
             ],
-            resetPasswordOtpHash: otpHash,
+            resetPasswordOtpHash: { $ne: null },
             resetPasswordExpires: { $gt: new Date() }
         });
 
@@ -819,20 +1430,36 @@ app.post('/api/auth/reset-password', passwordResetLimiter, async (req, res) => {
             return res.status(400).json({ error: 'Invalid or expired 6-digit reset code.' });
         }
 
-        user.passwordHash = await bcrypt.hash(newPassword, 10);
+        const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+        if (!safeCompare(otpHash, user.resetPasswordOtpHash)) {
+            user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
+            if (user.resetPasswordAttempts >= 5) {
+                user.resetPasswordOtpHash = null;
+                user.resetPasswordExpires = null;
+                user.resetPasswordAttempts = 0;
+            }
+            await user.save();
+            return res.status(400).json({ error: 'Invalid or expired 6-digit reset code.' });
+        }
+
+        user.passwordHash = await bcrypt.hash(newPassword, 12);
+        user.tokenVersion = (user.tokenVersion || 0) + 1;
         user.resetPasswordOtpHash = null;
         user.resetPasswordExpires = null;
+        user.resetPasswordAttempts = 0;
         await user.save();
+
+        clearAuthCookie(req, res);
 
         await Notification.create({
             userId: user._id,
             title: '🔐 Password Reset Successful',
-            message: 'Your LTRIX account password was recently reset via email verification.'
+            message: 'Your LTRIX account password was recently reset via email verification. All previous sessions were signed out.'
         });
 
         res.json({ message: 'Password reset successful! You can now log in with your new password.' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'RESET_PASSWORD');
     }
 });
 
@@ -841,13 +1468,11 @@ app.get('/api/public/platform-stats', async (req, res) => {
     try {
         const totalMembersCount = await User.countDocuments();
 
-        // Fetch the 3 most recent completed withdrawals
         const recentWithdrawals = await Transaction.find({ type: 'WITHDRAWAL', status: 'COMPLETED' })
             .sort({ createdAt: -1 })
             .limit(3)
             .populate('userId', 'username');
 
-        // Map data safely for public display
         const recentPayouts = recentWithdrawals.map(w => ({
             username: w.userId ? w.userId.username : 'Member',
             amount: w.amount,
@@ -859,14 +1484,14 @@ app.get('/api/public/platform-stats', async (req, res) => {
             recentPayouts
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'PUBLIC_STATS');
     }
 });
 
 // Get Member Dashboard
 app.get('/api/dashboard', auth, async (req, res) => {
     try {
-        const user = await User.findById(req.userId).select('-passwordHash');
+        const user = await User.findById(req.userId).select('-passwordHash -resetPasswordOtpHash -resetPasswordExpires -resetPasswordAttempts');
         if (!user) return res.status(404).json({ error: 'User not found' });
 
         const settings = await ensureSystemSettings();
@@ -966,7 +1591,7 @@ app.get('/api/dashboard', auth, async (req, res) => {
             paymentSettings: {
                 usdtEnabled: settings.usdtEnabled,
                 usdtNetwork: 'BNB Smart Chain (BEP20)',
-                usdtBep20Address: settings.usdtBep20Address,
+                usdtBep20Address: (pendingUsdtDeposit && pendingUsdtDeposit.expectedPlatformAddress) || settings.usdtBep20Address,
                 usdtConfirmations: settings.usdtConfirmations,
                 nairaDepositEnabled: settings.nairaDepositEnabled,
                 nairaExchangeRate: settings.nairaExchangeRate,
@@ -1010,9 +1635,10 @@ app.get('/api/dashboard', auth, async (req, res) => {
             tickets
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'DASHBOARD');
     }
 });
+
 // ==========================================================
 // 5. USDT BEP20 UNIQUE 3-DECIMAL DEPOSIT & NGN BANK DEPOSIT
 // ==========================================================
@@ -1020,6 +1646,9 @@ app.get('/api/dashboard', auth, async (req, res) => {
 app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (req, res) => {
     try {
         const rawAmount = Number(req.body.amount);
+        if (!Number.isFinite(rawAmount)) {
+            return res.status(400).json({ error: 'Minimum deposit is $5.00 USDT.' });
+        }
         const baseAmount = round2(rawAmount);
 
         if (!isFinite(baseAmount) || baseAmount < 5) {
@@ -1027,13 +1656,13 @@ app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (re
         }
 
         const settings = await ensureSystemSettings();
-        if (!settings.usdtEnabled || !settings.usdtBep20Address || !settings.usdtBep20Address.trim()) {
+        if (!settings.usdtEnabled || !isValidBep20Address(settings.usdtBep20Address)) {
             return res.status(403).json({ error: 'USDT BEP20 deposits are currently unavailable.' });
         }
 
         const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000);
         await Transaction.updateMany(
-            { userId: req.userId, status: 'PENDING', type: 'DEPOSIT', isUsdtDeposit: true, createdAt: { $lt: thirtyMinsAgo } },
+            { type: 'DEPOSIT', isUsdtDeposit: true, status: 'PENDING', createdAt: { $lt: thirtyMinsAgo } },
             { $set: { status: 'REJECTED', description: 'USDT Deposit Request auto-expired' } }
         );
 
@@ -1050,17 +1679,22 @@ app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (re
                 exactAmount: existing.adjustedAmount,
                 decimalOffset: existing.decimalOffset,
                 network: 'BEP20',
-                address: settings.usdtBep20Address,
+                address: existing.expectedPlatformAddress || settings.usdtBep20Address,
                 confirmations: settings.usdtConfirmations,
                 reference: existing.reference
             });
         }
 
         const baseMills = Math.round(baseAmount * 1000);
-        let uniqueAdjustedAmount = 0;
+        const shuffledOffsets = Array.from({ length: 100 }, (_, i) => i + 1);
+        for (let i = shuffledOffsets.length - 1; i > 0; i--) {
+            const j = crypto.randomInt(0, i + 1);
+            [shuffledOffsets[i], shuffledOffsets[j]] = [shuffledOffsets[j], shuffledOffsets[i]];
+        }
+
+        let newTx = null;
         let chosenOffset = 0;
 
-        const shuffledOffsets = Array.from({ length: 100 }, (_, i) => i + 1).sort(() => Math.random() - 0.5);
         for (const millOffset of shuffledOffsets) {
             const candidate = round3((baseMills + millOffset) / 1000);
             const conflict = await Transaction.exists({
@@ -1069,38 +1703,63 @@ app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (re
                 status: 'PENDING',
                 adjustedAmount: candidate
             });
-            if (!conflict) {
-                uniqueAdjustedAmount = candidate;
-                chosenOffset = round3(millOffset / 1000);
+            if (conflict) continue;
+
+            const offsetVal = round3(millOffset / 1000);
+            const reference = `UDEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+            try {
+                newTx = await Transaction.create({
+                    userId: req.userId,
+                    type: 'DEPOSIT',
+                    amount: candidate,
+                    requestedAmount: baseAmount,
+                    adjustedAmount: candidate,
+                    decimalOffset: offsetVal,
+                    fee: 0,
+                    netAmount: candidate,
+                    paymentMethod: 'USDT_BEP20',
+                    paymentCurrency: 'USDT',
+                    usdtNetwork: 'BEP20',
+                    expectedPlatformAddress: settings.usdtBep20Address.trim(),
+                    isUsdtDeposit: true,
+                    reference,
+                    status: 'PENDING',
+                    description: `USDT (BEP20) Deposit Request — Base: $${baseAmount.toFixed(2)} | Exact Transfer: ${candidate.toFixed(3)} USDT`
+                });
+                chosenOffset = offsetVal;
                 break;
+            } catch (createErr) {
+                if (createErr && createErr.code === 11000) {
+                    const concurrentExisting = await Transaction.findOne({
+                        userId: req.userId,
+                        type: 'DEPOSIT',
+                        isUsdtDeposit: true,
+                        status: 'PENDING'
+                    });
+                    if (concurrentExisting) {
+                        return res.json({
+                            success: true,
+                            requestedAmount: concurrentExisting.requestedAmount,
+                            exactAmount: concurrentExisting.adjustedAmount,
+                            decimalOffset: concurrentExisting.decimalOffset,
+                            network: 'BEP20',
+                            address: concurrentExisting.expectedPlatformAddress || settings.usdtBep20Address,
+                            confirmations: settings.usdtConfirmations,
+                            reference: concurrentExisting.reference
+                        });
+                    }
+                    continue;
+                }
+                throw createErr;
             }
         }
 
-        if (!uniqueAdjustedAmount) {
+        if (!newTx) {
             return res.status(500).json({
                 error: 'High volume for this exact base amount right now. Please try a different amount (e.g., $11 instead of $10).'
             });
         }
-
-        const reference = `UDEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
-
-        const newTx = await Transaction.create({
-            userId: req.userId,
-            type: 'DEPOSIT',
-            amount: uniqueAdjustedAmount,
-            requestedAmount: baseAmount,
-            adjustedAmount: uniqueAdjustedAmount,
-            decimalOffset: chosenOffset,
-            fee: 0,
-            netAmount: uniqueAdjustedAmount,
-            paymentMethod: 'USDT_BEP20',
-            paymentCurrency: 'USDT',
-            usdtNetwork: 'BEP20',
-            isUsdtDeposit: true,
-            reference,
-            status: 'PENDING',
-            description: `USDT (BEP20) Deposit Request — Base: $${baseAmount.toFixed(2)} | Exact Transfer: ${uniqueAdjustedAmount.toFixed(3)} USDT`
-        });
 
         res.json({
             success: true,
@@ -1108,17 +1767,16 @@ app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (re
             exactAmount: newTx.adjustedAmount,
             decimalOffset: chosenOffset,
             network: 'BEP20',
-            address: settings.usdtBep20Address,
+            address: newTx.expectedPlatformAddress || settings.usdtBep20Address,
             confirmations: settings.usdtConfirmations,
-            reference
+            reference: newTx.reference
         });
     } catch (err) {
-        console.error('USDT request error:', err);
-        res.status(500).json({ error: 'Internal server error generating USDT deposit request.' });
+        return handleRouteError(res, err, 'USDT_DEPOSIT_REQUEST');
     }
 });
 
-app.post('/api/wallet/usdt-deposit-request/cancel', auth, async (req, res) => {
+app.post('/api/wallet/usdt-deposit-request/cancel', auth, usdtCancelLimiter, async (req, res) => {
     try {
         await Transaction.updateMany(
             { userId: req.userId, type: 'DEPOSIT', isUsdtDeposit: true, status: 'PENDING' },
@@ -1126,13 +1784,20 @@ app.post('/api/wallet/usdt-deposit-request/cancel', auth, async (req, res) => {
         );
         res.json({ success: true, message: 'Pending USDT deposit request cancelled.' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'USDT_DEPOSIT_CANCEL');
     }
 });
 
-app.post('/api/wallet/deposit-usdt', auth, async (req, res) => {
+app.post('/api/wallet/deposit-usdt', auth, usdtVerifyLimiter, async (req, res) => {
     try {
         const { txid } = req.body;
+
+        const thirtyMinsAgo = new Date(Date.now() - 30 * 60 * 1000);
+        await Transaction.updateMany(
+            { userId: req.userId, type: 'DEPOSIT', isUsdtDeposit: true, status: 'PENDING', createdAt: { $lt: thirtyMinsAgo } },
+            { $set: { status: 'REJECTED', description: 'USDT BEP20 Deposit Request auto-expired (30m timeout)' } }
+        );
+
         const pendingTx = await Transaction.findOne({
             userId: req.userId,
             type: 'DEPOSIT',
@@ -1149,7 +1814,7 @@ app.post('/api/wallet/deposit-usdt', auth, async (req, res) => {
             return res.status(403).json({ error: 'USDT BEP20 deposits are currently disabled.' });
         }
 
-        const platformAddress = String(settings.usdtBep20Address || '').trim();
+        const platformAddress = String(pendingTx.expectedPlatformAddress || settings.usdtBep20Address || '').trim();
         const requiredConfirmations = Number(settings.usdtConfirmations) || 12;
         const expectedAmount = round3(pendingTx.adjustedAmount);
 
@@ -1160,60 +1825,71 @@ app.post('/api/wallet/deposit-usdt', auth, async (req, res) => {
             });
         }
 
-        const existingTx = await Transaction.findOne({ txid: effectiveTxid });
-        const existingManual = await ManualCreditAudit.findOne({ txidOrReference: effectiveTxid });
+        const txidHexOnly = effectiveTxid.slice(2);
+        const txidMatchRegex = new RegExp(`^(?:0x)?${txidHexOnly}$`, 'i');
+
+        const existingTx = await Transaction.findOne({ txid: txidMatchRegex });
+        const existingManual = await ManualCreditAudit.findOne({ txidOrReference: txidMatchRegex });
         if (existingTx || existingManual) {
             return res.status(400).json({ error: 'This Transaction Hash (TXID) has already been used.' });
         }
 
-        let actualAmountReceived = 0;
+        const minTimestampSec = Math.floor(pendingTx.createdAt.getTime() / 1000);
+
         try {
-            actualAmountReceived = await verifyBep20UsdtDeposit({
+            await verifyBep20UsdtDeposit({
                 txid: effectiveTxid,
                 platformAddress,
-                requiredConfirmations
+                requiredConfirmations,
+                expectedAmount,
+                minTimestampSec
             });
         } catch (verifyErr) {
             return res.status(400).json({ error: verifyErr.message });
         }
 
-        const roundedReceived = round3(actualAmountReceived);
-        if (roundedReceived !== expectedAmount) {
-            return res.status(400).json({
-                error: `Exact Decimal Mismatch! Your request required EXACTLY ${expectedAmount.toFixed(3)} USDT, but the blockchain transfer was ${roundedReceived.toFixed(3)} USDT. Please contact support or ask Admin for a Manual Credit with your TXID.`
-            });
-        }
-
-        const updatedTx = await Transaction.findOneAndUpdate(
-            { _id: pendingTx._id, status: 'PENDING' },
-            {
-                $set: {
-                    status: 'COMPLETED',
-                    txid: effectiveTxid,
-                    description: `Verified USDT (BEP20) Deposit (${expectedAmount.toFixed(3)} USDT)`
+        const updatedTx = await runWithTransaction(async (session) => {
+            let txDoc;
+            try {
+                txDoc = await Transaction.findOneAndUpdate(
+                    { _id: pendingTx._id, status: 'PENDING' },
+                    {
+                        $set: {
+                            status: 'COMPLETED',
+                            txid: effectiveTxid,
+                            description: `Verified USDT (BEP20) Deposit (${expectedAmount.toFixed(3)} USDT)`
+                        }
+                    },
+                    withSession(session, { new: true })
+                );
+            } catch (updateErr) {
+                if (updateErr && updateErr.code === 11000) {
+                    throw new HttpError(400, 'This Transaction Hash (TXID) has already been used.');
                 }
-            },
-            { new: true }
-        );
+                throw updateErr;
+            }
 
-        if (!updatedTx) {
-            return res.status(400).json({ error: 'Deposit request already processed or expired.' });
-        }
+            if (!txDoc) {
+                throw new HttpError(400, 'Deposit request already processed or expired.');
+            }
 
-        const userAfterCredit = await User.findByIdAndUpdate(
-            req.userId,
-            { $inc: { availableBalance: expectedAmount } },
-            { new: true }
-        );
-        if (userAfterCredit) {
-            userAfterCredit.availableBalance = round3(userAfterCredit.availableBalance);
-            await userAfterCredit.save();
-        }
+            await User.findByIdAndUpdate(
+                req.userId,
+                buildBalanceIncPipeline(expectedAmount),
+                withSession(session, { new: true })
+            );
 
-        await Notification.create({
-            userId: req.userId,
-            title: 'USDT (BEP20) Deposit Verified & Credited!',
-            message: `Your transfer of ${expectedAmount.toFixed(3)} USDT (Ref: ${updatedTx.reference}) was verified on BNB Smart Chain and credited to your wallet.`
+            await createDoc(
+                Notification,
+                {
+                    userId: req.userId,
+                    title: 'USDT (BEP20) Deposit Verified & Credited!',
+                    message: `Your transfer of ${expectedAmount.toFixed(3)} USDT (Ref: ${txDoc.reference}) was verified on BNB Smart Chain and credited to your wallet.`
+                },
+                session
+            );
+
+            return txDoc;
         });
 
         res.json({
@@ -1222,12 +1898,11 @@ app.post('/api/wallet/deposit-usdt', auth, async (req, res) => {
             transaction: updatedTx
         });
     } catch (err) {
-        console.error('Deposit USDT Error:', err.message);
-        res.status(500).json({ error: 'Error verifying blockchain transaction. Please ensure the TXID is valid.' });
+        return handleRouteError(res, err, 'DEPOSIT_USDT');
     }
 });
 
-app.post('/api/wallet/naira-deposit-request', auth, async (req, res) => {
+app.post('/api/wallet/naira-deposit-request', auth, financialActionLimiter, async (req, res) => {
     try {
         const usdAmount = round2(Number(req.body.usdAmount));
         if (!isFinite(usdAmount) || usdAmount < 5) {
@@ -1294,11 +1969,11 @@ app.post('/api/wallet/naira-deposit-request', auth, async (req, res) => {
 
         res.json({ success: true, deposit });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'NAIRA_DEPOSIT_REQUEST');
     }
 });
 
-app.post('/api/wallet/naira-deposit-confirm', auth, async (req, res) => {
+app.post('/api/wallet/naira-deposit-confirm', auth, financialActionLimiter, async (req, res) => {
     try {
         const { senderInfo } = req.body;
         const tx = await Transaction.findOne({
@@ -1312,8 +1987,9 @@ app.post('/api/wallet/naira-deposit-confirm', auth, async (req, res) => {
 
         tx.status = 'PROCESSING';
         if (senderInfo && String(senderInfo).trim()) {
-            tx.txid = String(senderInfo).trim();
-            tx.description = `${tx.description} | Sender/Ref: ${String(senderInfo).trim()}`;
+            const cleanSender = String(senderInfo).trim().slice(0, 120);
+            tx.txid = cleanSender;
+            tx.description = `${tx.description} | Sender/Ref: ${cleanSender}`;
         }
         await tx.save();
 
@@ -1329,11 +2005,11 @@ app.post('/api/wallet/naira-deposit-confirm', auth, async (req, res) => {
             deposit: tx
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'NAIRA_DEPOSIT_CONFIRM');
     }
 });
 
-app.post('/api/wallet/naira-deposit-cancel', auth, async (req, res) => {
+app.post('/api/wallet/naira-deposit-cancel', auth, financialActionLimiter, async (req, res) => {
     try {
         await Transaction.updateMany(
             { userId: req.userId, type: 'DEPOSIT', isNairaDeposit: true, status: 'PENDING' },
@@ -1341,7 +2017,7 @@ app.post('/api/wallet/naira-deposit-cancel', auth, async (req, res) => {
         );
         res.json({ success: true, message: 'Naira deposit request cancelled.' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'NAIRA_DEPOSIT_CANCEL');
     }
 });
 
@@ -1349,7 +2025,7 @@ app.post('/api/wallet/naira-deposit-cancel', auth, async (req, res) => {
 // 6. USDT-ONLY WITHDRAWALS, REWARDS, NOTIFICATIONS & PACKAGES
 // ==========================================================
 
-app.put('/api/wallet/withdrawal-address', auth, async (req, res) => {
+app.put('/api/wallet/withdrawal-address', auth, financialActionLimiter, async (req, res) => {
     try {
         const address = String(req.body.usdtWithdrawalAddress || '').trim();
         if (!isValidBep20Address(address)) {
@@ -1362,25 +2038,28 @@ app.put('/api/wallet/withdrawal-address', auth, async (req, res) => {
             req.userId,
             { $set: { usdtWithdrawalAddress: address } },
             { new: true }
-        ).select('-passwordHash');
+        ).select('-passwordHash -resetPasswordOtpHash -resetPasswordExpires -resetPasswordAttempts');
 
         res.json({
             message: 'Default USDT (BEP20) withdrawal wallet saved!',
             usdtWithdrawalAddress: user.usdtWithdrawalAddress
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'WITHDRAWAL_ADDRESS');
     }
 });
 
-app.post('/api/wallet/withdraw', auth, async (req, res) => {
+app.post('/api/wallet/withdraw', auth, financialActionLimiter, async (req, res) => {
     try {
         const amount = round2(Number(req.body.amount));
-        if (!amount || amount < 5) {
+        if (!isFinite(amount) || amount < 5) {
             return res.status(400).json({ error: 'Minimum LTRIX withdrawal is $5.00 USDT' });
         }
 
         const startOfTodayUtc = getStartOfUtcDay();
+        const withdrawalDayKey = startOfTodayUtc.toISOString().slice(0, 10);
+        const nextResetAt = new Date(startOfTodayUtc.getTime() + 24 * 60 * 60 * 1000);
+
         const existingWithdrawalToday = await Transaction.findOne({
             userId: req.userId,
             type: 'WITHDRAWAL',
@@ -1388,7 +2067,6 @@ app.post('/api/wallet/withdraw', auth, async (req, res) => {
             createdAt: { $gte: startOfTodayUtc }
         });
         if (existingWithdrawalToday) {
-            const nextResetAt = new Date(startOfTodayUtc.getTime() + 24 * 60 * 60 * 1000);
             return res.status(429).json({
                 error: `Daily withdrawal limit reached. LTRIX allows exactly 1 withdrawal request per day (UTC). Your next withdrawal will be available after ${nextResetAt.toISOString()} (00:00 UTC).`
             });
@@ -1397,7 +2075,6 @@ app.post('/api/wallet/withdraw', auth, async (req, res) => {
         const userCheck = await User.findById(req.userId);
         if (!userCheck) return res.status(404).json({ error: 'User not found' });
 
-        // LOCKED users cannot withdraw
         if (userCheck.status === 'LOCKED') {
             return res.status(403).json({ error: 'Your account is currently locked from making withdrawals. Please contact support.' });
         }
@@ -1411,62 +2088,80 @@ app.post('/api/wallet/withdraw', auth, async (req, res) => {
 
         const fee = round2(amount * 0.05);
         const netAmount = round2(amount - fee);
-
-        // Atomic balance check and deduction to prevent concurrent race conditions
-        const user = await User.findOneAndUpdate(
-            {
-                _id: req.userId,
-                status: { $ne: 'LOCKED' },
-                availableBalance: { $gte: amount }
-            },
-            {
-                $inc: { availableBalance: -amount },
-                $set: { usdtWithdrawalAddress: targetAddress }
-            },
-            { new: true }
-        ).select('-passwordHash');
-
-        if (!user) {
-            return res.status(400).json({ error: 'Insufficient available balance' });
-        }
-
-        user.availableBalance = round3(user.availableBalance);
-        await user.save();
-
         const reference = `WDR-${Date.now()}-${crypto.randomBytes(2).toString('hex').toUpperCase()}`;
 
-        await Transaction.create({
-            userId: req.userId,
-            type: 'WITHDRAWAL',
-            amount,
-            fee,
-            netAmount: -amount,
-            paymentMethod: 'USDT_BEP20',
-            paymentCurrency: 'USDT',
-            usdtNetwork: 'BEP20',
-            withdrawalAddress: targetAddress,
-            withdrawalNetwork: 'BEP20',
-            reference,
-            description: `USDT (BEP20) Withdrawal: $${amount.toFixed(2)} (5% Fee: $${fee.toFixed(2)}, Net Payout: ${netAmount.toFixed(2)} USDT) → ${targetAddress}`,
-            status: 'PENDING'
-        });
+        const updatedUser = await runWithTransaction(async (session) => {
+            const user = await User.findOneAndUpdate(
+                {
+                    _id: req.userId,
+                    status: { $ne: 'LOCKED' },
+                    availableBalance: { $gte: amount }
+                },
+                buildBalanceIncPipeline(-amount, { usdtWithdrawalAddress: { $literal: targetAddress } }),
+                withSession(session, { new: true })
+            ).select('-passwordHash -resetPasswordOtpHash -resetPasswordExpires -resetPasswordAttempts');
 
-        await Notification.create({
-            userId: req.userId,
-            title: 'USDT (BEP20) Withdrawal Submitted',
-            message: `Your withdrawal of ${netAmount.toFixed(2)} USDT (after 5% fee) to ${targetAddress} is pending admin verification.`
+            if (!user) {
+                throw new HttpError(400, 'Insufficient available balance');
+            }
+
+            try {
+                await createDoc(
+                    Transaction,
+                    {
+                        userId: req.userId,
+                        type: 'WITHDRAWAL',
+                        amount,
+                        fee,
+                        netAmount: -amount,
+                        paymentMethod: 'USDT_BEP20',
+                        paymentCurrency: 'USDT',
+                        usdtNetwork: 'BEP20',
+                        withdrawalAddress: targetAddress,
+                        withdrawalNetwork: 'BEP20',
+                        withdrawalDayKey,
+                        reference,
+                        description: `USDT (BEP20) Withdrawal: $${amount.toFixed(2)} (5% Fee: $${fee.toFixed(2)}, Net Payout: ${netAmount.toFixed(2)} USDT) → ${targetAddress}`,
+                        status: 'PENDING'
+                    },
+                    session
+                );
+            } catch (txErr) {
+                if (!session) {
+                    await User.findByIdAndUpdate(req.userId, buildBalanceIncPipeline(amount));
+                }
+                if (txErr && txErr.code === 11000) {
+                    throw new HttpError(
+                        429,
+                        `Daily withdrawal limit reached. LTRIX allows exactly 1 withdrawal request per day (UTC). Your next withdrawal will be available after ${nextResetAt.toISOString()} (00:00 UTC).`
+                    );
+                }
+                throw txErr;
+            }
+
+            await createDoc(
+                Notification,
+                {
+                    userId: req.userId,
+                    title: 'USDT (BEP20) Withdrawal Submitted',
+                    message: `Your withdrawal of ${netAmount.toFixed(2)} USDT (after 5% fee) to ${targetAddress} is pending admin verification.`
+                },
+                session
+            );
+
+            return user;
         });
 
         res.json({
             message: `USDT (BEP20) withdrawal submitted! Net payout of ${netAmount.toFixed(2)} USDT to ${targetAddress} is pending verification.`,
-            user
+            user: updatedUser
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'WITHDRAW');
     }
 });
 
-app.post('/api/rewards/claim-weekly', auth, async (req, res) => {
+app.post('/api/rewards/claim-weekly', auth, financialActionLimiter, async (req, res) => {
     try {
         const { tier } = req.body;
         const tierConfig = {
@@ -1496,51 +2191,79 @@ app.post('/api/rewards/claim-weekly', auth, async (req, res) => {
         }
 
         await ensureSystemSettings();
-        const updatedSettings = await SystemSetting.findOneAndUpdate(
-            {
-                key: 'GLOBAL_CONFIG',
-                verifiedPromotionalBudget: { $gte: tierConfig.rewardAmount }
-            },
-            {
-                $inc: { verifiedPromotionalBudget: -tierConfig.rewardAmount }
-            },
-            { new: true }
-        );
 
-        if (!updatedSettings) {
-            return res.status(400).json({ error: 'Promotional budget exhausted for this cycle. Please contact support.' });
-        }
+        await runWithTransaction(async (session) => {
+            let createdClaim;
+            try {
+                createdClaim = await createDoc(
+                    WeeklyClaim,
+                    {
+                        userId: req.userId,
+                        weekKey,
+                        tier,
+                        amount: tierConfig.rewardAmount
+                    },
+                    session
+                );
+            } catch (claimErr) {
+                if (claimErr && claimErr.code === 11000) {
+                    throw new HttpError(400, `You have already claimed the ${tierConfig.label} for week ${weekKey}.`);
+                }
+                throw claimErr;
+            }
 
-        await WeeklyClaim.create({ userId: req.userId, weekKey, tier, amount: tierConfig.rewardAmount });
-        const updatedUser = await User.findByIdAndUpdate(
-            req.userId,
-            { $inc: { availableBalance: tierConfig.rewardAmount } },
-            { new: true }
-        );
-        if (updatedUser) {
-            updatedUser.availableBalance = round3(updatedUser.availableBalance);
-            await updatedUser.save();
-        }
+            const updatedSettings = await SystemSetting.findOneAndUpdate(
+                {
+                    key: 'GLOBAL_CONFIG',
+                    verifiedPromotionalBudget: { $gte: tierConfig.rewardAmount }
+                },
+                {
+                    $inc: { verifiedPromotionalBudget: -tierConfig.rewardAmount }
+                },
+                withSession(session, { new: true })
+            );
 
-        await Transaction.create({
-            userId: req.userId,
-            type: 'WEEKLY_REWARD',
-            amount: tierConfig.rewardAmount,
-            fee: 0,
-            netAmount: tierConfig.rewardAmount,
-            description: `${tierConfig.label} — Settled from Verified Promotional Budget (${weekKey})`,
-            status: 'COMPLETED'
-        });
+            if (!updatedSettings) {
+                if (!session && createdClaim) {
+                    await WeeklyClaim.findByIdAndDelete(createdClaim._id);
+                }
+                throw new HttpError(400, 'Promotional budget exhausted for this cycle. Please contact support.');
+            }
 
-        await Notification.create({
-            userId: req.userId,
-            title: '🏆 Weekly Promotional Reward Claimed!',
-            message: `$${tierConfig.rewardAmount.toFixed(2)} USD (${tierConfig.label}) has been credited to your available wallet balance.`
+            await User.findByIdAndUpdate(
+                req.userId,
+                buildBalanceIncPipeline(tierConfig.rewardAmount),
+                withSession(session, { new: true })
+            );
+
+            await createDoc(
+                Transaction,
+                {
+                    userId: req.userId,
+                    type: 'WEEKLY_REWARD',
+                    amount: tierConfig.rewardAmount,
+                    fee: 0,
+                    netAmount: tierConfig.rewardAmount,
+                    description: `${tierConfig.label} — Settled from Verified Promotional Budget (${weekKey})`,
+                    status: 'COMPLETED'
+                },
+                session
+            );
+
+            await createDoc(
+                Notification,
+                {
+                    userId: req.userId,
+                    title: '🏆 Weekly Promotional Reward Claimed!',
+                    message: `$${tierConfig.rewardAmount.toFixed(2)} USD (${tierConfig.label}) has been credited to your available wallet balance.`
+                },
+                session
+            );
         });
 
         res.json({ message: `${tierConfig.label} credited to your wallet!` });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'CLAIM_WEEKLY_REWARD');
     }
 });
 
@@ -1549,30 +2272,32 @@ app.post('/api/notifications/read-all', auth, async (req, res) => {
         await Notification.updateMany({ userId: req.userId, isRead: false }, { $set: { isRead: true } });
         res.json({ message: 'All notifications marked as read' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'NOTIFICATIONS_READ_ALL');
     }
 });
 
 app.patch('/api/notifications/:id/read', auth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid notification ID' });
+        }
         await Notification.findOneAndUpdate({ _id: req.params.id, userId: req.userId }, { $set: { isRead: true } });
         res.json({ message: 'Notification marked as read' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'NOTIFICATION_READ');
     }
 });
 
-app.post('/api/packages/purchase', auth, async (req, res) => {
+app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res) => {
     try {
         const { planId } = req.body;
+        if (!isValidObjectId(planId)) {
+            return res.status(400).json({ error: 'Invalid LTRIX Package ID' });
+        }
+
         const plan = await PackagePlan.findById(planId);
         if (!plan) return res.status(404).json({ error: 'LTRIX Package not found' });
         if (plan.isLocked) return res.status(400).json({ error: 'This LTRIX package tier is currently locked' });
-
-        const existingCount = await ActivePackage.countDocuments({ userId: req.userId, planId: plan._id });
-        if (existingCount >= plan.purchaseLimit) {
-            return res.status(400).json({ error: `Purchase limit reached (${plan.purchaseLimit}x max for this package)` });
-        }
 
         if (plan.category === 'HOT') {
             const hotWindow = await getHotWindowStatus();
@@ -1583,139 +2308,207 @@ app.post('/api/packages/purchase', auth, async (req, res) => {
             }
         }
 
-        const netBalanceDelta = round3(-plan.price + plan.dailyIncome);
-
-        // Atomic balance check and deduction (+ immediate Day 1 dailyIncome credit)
-        const user = await User.findOneAndUpdate(
-            {
-                _id: req.userId,
-                availableBalance: { $gte: plan.price }
-            },
-            {
-                $inc: { availableBalance: netBalanceDelta }
-            },
-            { new: true }
-        );
-
-        if (!user) {
-            return res.status(400).json({ error: 'Insufficient balance to purchase this package' });
+        const existingPackages = await ActivePackage.find({ userId: req.userId, planId: plan._id })
+            .select('purchaseSlotIndex');
+        if (existingPackages.length >= plan.purchaseLimit) {
+            return res.status(400).json({ error: `Purchase limit reached (${plan.purchaseLimit}x max for this package)` });
         }
 
-        if (plan.category === 'HOT') {
-            const claimedPlan = await PackagePlan.findOneAndUpdate(
-                {
-                    _id: plan._id,
-                    isLocked: false,
-                    $expr: { $lt: ['$slotsClaimed', '$totalSlots'] }
-                },
-                { $inc: { slotsClaimed: 1 } },
-                { new: true }
-            );
-
-            if (!claimedPlan) {
-                // Refund the balance change if slots sold out concurrently
-                await User.findByIdAndUpdate(req.userId, {
-                    $inc: { availableBalance: -netBalanceDelta }
-                });
-                return res.status(400).json({
-                    error: '⚡ Sold Out! All Fastest Finger slots for this Sunday Hot Package have been claimed.'
-                });
+        const usedSlots = new Set(
+            existingPackages
+                .map(p => p.purchaseSlotIndex)
+                .filter(idx => typeof idx === 'number')
+        );
+        let purchaseSlotIndex = null;
+        for (let slot = 1; slot <= plan.purchaseLimit; slot++) {
+            if (!usedSlots.has(slot)) {
+                purchaseSlotIndex = slot;
+                break;
             }
         }
+        if (purchaseSlotIndex === null) {
+            return res.status(400).json({ error: `Purchase limit reached (${plan.purchaseLimit}x max for this package)` });
+        }
 
-        user.availableBalance = round3(user.availableBalance);
-        await user.save();
-
-        const now = new Date();
-        const nextPayoutAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
-        const expiresAt = new Date(now.getTime() + (plan.durationDays - 1) * 24 * 60 * 60 * 1000);
+        const netBalanceDelta = round3(-plan.price + plan.dailyIncome);
         const labelPrefix = plan.category === 'HOT' ? '🔥 HOT' : 'LTRIX';
 
-        await ActivePackage.create({
-            userId: user._id,
-            planId: plan._id,
-            category: plan.category,
-            price: plan.price,
-            dailyIncome: plan.dailyIncome,
-            durationDays: plan.durationDays,
-            daysCredited: 1,
-            nextPayoutAt,
-            expiresAt,
-            status: plan.durationDays === 1 ? 'COMPLETED' : 'ACTIVE'
-        });
-
-        await Transaction.create({
-            userId: user._id,
-            type: 'PACKAGE_PURCHASE',
-            amount: plan.price,
-            fee: 0,
-            netAmount: -plan.price,
-            description: `Activated ${labelPrefix} $${plan.price} Package`
-        });
-
-        await Transaction.create({
-            userId: user._id,
-            type: 'DAILY_INCOME',
-            amount: plan.dailyIncome,
-            fee: 0,
-            netAmount: plan.dailyIncome,
-            description: `Immediate Day 1/${plan.durationDays} reward for ${labelPrefix} $${plan.price} Package`
-        });
-
-        await Notification.create({
-            userId: user._id,
-            title: `${labelPrefix} Package Activated!`,
-            message: `Your $${plan.price} ${plan.category === 'HOT' ? 'Sunday Hot Plan' : 'package'} is active! Day 1 reward of $${plan.dailyIncome} was credited immediately.`
-        });
-
-        if (user.referredBy) {
-            const commission = round2(plan.price * 0.06);
-            const refUser = await User.findByIdAndUpdate(
-                user.referredBy,
-                { $inc: { availableBalance: commission, referralEarnings: commission } },
-                { new: true }
+        await runWithTransaction(async (session) => {
+            const user = await User.findOneAndUpdate(
+                {
+                    _id: req.userId,
+                    availableBalance: { $gte: plan.price }
+                },
+                buildBalanceIncPipeline(netBalanceDelta),
+                withSession(session, { new: true })
             );
-            if (refUser) {
-                refUser.availableBalance = round3(refUser.availableBalance);
-                refUser.referralEarnings = round2(refUser.referralEarnings);
-                await refUser.save();
+
+            if (!user) {
+                throw new HttpError(400, 'Insufficient balance to purchase this package');
             }
 
-            await Transaction.create({
-                userId: user.referredBy,
-                relatedUserId: user._id,
-                type: 'REFERRAL_BONUS',
-                amount: commission,
-                fee: 0,
-                netAmount: commission,
-                description: `6% LTRIX Referral Bonus from ${user.username}'s ${labelPrefix} $${plan.price} package`
-            });
+            let claimedHotSlot = false;
+            if (plan.category === 'HOT') {
+                const claimedPlan = await PackagePlan.findOneAndUpdate(
+                    {
+                        _id: plan._id,
+                        isLocked: false,
+                        $expr: { $lt: ['$slotsClaimed', '$totalSlots'] }
+                    },
+                    { $inc: { slotsClaimed: 1 } },
+                    withSession(session, { new: true })
+                );
 
-            await Notification.create({
-                userId: user.referredBy,
-                title: '🎁 6% Referral Commission Credited!',
-                message: `You earned $${commission.toFixed(2)} USD (6%) from ${user.username}'s $${plan.price} package activation.`
-            });
-        }
+                if (!claimedPlan) {
+                    if (!session) {
+                        await User.findByIdAndUpdate(req.userId, buildBalanceIncPipeline(-netBalanceDelta));
+                    }
+                    throw new HttpError(
+                        400,
+                        '⚡ Sold Out! All Fastest Finger slots for this Sunday Hot Package have been claimed.'
+                    );
+                }
+                claimedHotSlot = true;
+            }
+
+            const now = new Date();
+            const nextPayoutAt = new Date(now.getTime() + 24 * 60 * 60 * 1000);
+            const expiresAt = new Date(now.getTime() + (plan.durationDays - 1) * 24 * 60 * 60 * 1000);
+
+            try {
+                await createDoc(
+                    ActivePackage,
+                    {
+                        userId: user._id,
+                        planId: plan._id,
+                        category: plan.category,
+                        purchaseSlotIndex,
+                        price: plan.price,
+                        dailyIncome: plan.dailyIncome,
+                        durationDays: plan.durationDays,
+                        daysCredited: 1,
+                        nextPayoutAt,
+                        expiresAt,
+                        status: plan.durationDays === 1 ? 'COMPLETED' : 'ACTIVE'
+                    },
+                    session
+                );
+            } catch (pkgErr) {
+                if (!session) {
+                    await User.findByIdAndUpdate(req.userId, buildBalanceIncPipeline(-netBalanceDelta));
+                    if (claimedHotSlot) {
+                        await PackagePlan.findByIdAndUpdate(plan._id, { $inc: { slotsClaimed: -1 } });
+                    }
+                }
+                if (pkgErr && pkgErr.code === 11000) {
+                    throw new HttpError(400, `Purchase limit reached (${plan.purchaseLimit}x max for this package)`);
+                }
+                throw pkgErr;
+            }
+
+            await createDoc(
+                Transaction,
+                {
+                    userId: user._id,
+                    type: 'PACKAGE_PURCHASE',
+                    amount: plan.price,
+                    fee: 0,
+                    netAmount: -plan.price,
+                    description: `Activated ${labelPrefix} $${plan.price} Package`
+                },
+                session
+            );
+
+            await createDoc(
+                Transaction,
+                {
+                    userId: user._id,
+                    type: 'DAILY_INCOME',
+                    amount: plan.dailyIncome,
+                    fee: 0,
+                    netAmount: plan.dailyIncome,
+                    description: `Immediate Day 1/${plan.durationDays} reward for ${labelPrefix} $${plan.price} Package`
+                },
+                session
+            );
+
+            await createDoc(
+                Notification,
+                {
+                    userId: user._id,
+                    title: `${labelPrefix} Package Activated!`,
+                    message: `Your $${plan.price} ${plan.category === 'HOT' ? 'Sunday Hot Plan' : 'package'} is active! Day 1 reward of $${plan.dailyIncome} was credited immediately.`
+                },
+                session
+            );
+
+            if (user.referredBy && String(user.referredBy) !== String(user._id)) {
+                const commission = round2(plan.price * 0.06);
+                const refUser = await User.findByIdAndUpdate(
+                    user.referredBy,
+                    [
+                        {
+                            $set: {
+                                availableBalance: {
+                                    $round: [{ $add: [{ $ifNull: ['$availableBalance', 0] }, commission] }, 3]
+                                },
+                                referralEarnings: {
+                                    $round: [{ $add: [{ $ifNull: ['$referralEarnings', 0] }, commission] }, 2]
+                                }
+                            }
+                        }
+                    ],
+                    withSession(session, { new: true })
+                );
+
+                if (refUser) {
+                    await createDoc(
+                        Transaction,
+                        {
+                            userId: user.referredBy,
+                            relatedUserId: user._id,
+                            type: 'REFERRAL_BONUS',
+                            amount: commission,
+                            fee: 0,
+                            netAmount: commission,
+                            description: `6% LTRIX Referral Bonus from ${user.username}'s ${labelPrefix} $${plan.price} package`
+                        },
+                        session
+                    );
+
+                    await createDoc(
+                        Notification,
+                        {
+                            userId: user.referredBy,
+                            title: '🎁 6% Referral Commission Credited!',
+                            message: `You earned $${commission.toFixed(2)} USD (6%) from ${user.username}'s $${plan.price} package activation.`
+                        },
+                        session
+                    );
+                }
+            }
+        });
 
         res.json({
             message: `${labelPrefix} $${plan.price} Package activated! Day 1 reward ($${plan.dailyIncome}) credited immediately.`
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'PACKAGE_PURCHASE');
     }
 });
 
-app.post('/api/support/ticket', auth, async (req, res) => {
+app.post('/api/support/ticket', auth, financialActionLimiter, async (req, res) => {
     try {
-        const { category, subject, message } = req.body;
+        const category = String(req.body.category || 'GENERAL').trim().slice(0, 30);
+        const subject = String(req.body.subject || '').trim().slice(0, 160);
+        const message = String(req.body.message || '').trim().slice(0, 2000);
         if (!subject || !message) return res.status(400).json({ error: 'Subject and message are required' });
 
-        const ticketRef = `TKT-${Math.floor(100000 + Math.random() * 900000)}`;
+        const ticketRef = `TKT-${crypto.randomInt(100000, 1000000)}`;
         const ticket = await Ticket.create({
             userId: req.userId,
             ticketRef,
-            category: category || 'GENERAL',
+            category,
             subject,
             message
         });
@@ -1728,7 +2521,7 @@ app.post('/api/support/ticket', auth, async (req, res) => {
 
         res.json({ message: `Support ticket ${ticketRef} submitted`, ticket });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'SUPPORT_TICKET');
     }
 });
 
@@ -1739,7 +2532,9 @@ app.post('/api/support/ticket', auth, async (req, res) => {
 app.get('/api/admin/overview', adminAuth, async (req, res) => {
     try {
         const settings = await ensureSystemSettings();
-        const users = await User.find().select('-passwordHash').sort({ createdAt: -1 });
+        const users = await User.find()
+            .select('-passwordHash -resetPasswordOtpHash -resetPasswordExpires -resetPasswordAttempts')
+            .sort({ createdAt: -1 });
         const standardPlans = await PackagePlan.find({ category: 'STANDARD' }).sort({ price: 1 });
         const hotPlans = await PackagePlan.find({ category: 'HOT' }).sort({ price: 1 });
         const hotWindow = await getHotWindowStatus();
@@ -1758,6 +2553,11 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             .sort({ createdAt: -1 })
             .limit(50);
 
+        const adminAuditLogs = await AdminAuditLog.find()
+            .populate('targetUserId', 'username email')
+            .sort({ createdAt: -1 })
+            .limit(100);
+
         const tickets = await Ticket.find()
             .populate('userId', 'username email')
             .sort({ createdAt: -1 });
@@ -1771,10 +2571,11 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             pendingWithdrawals,
             deposits,
             manualAuditLogs,
+            adminAuditLogs,
             tickets
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_OVERVIEW');
     }
 });
 
@@ -1782,31 +2583,43 @@ app.put('/api/admin/community-settings', adminAuth, async (req, res) => {
     try {
         const { communityPopupEnabled, whatsappEnabled, whatsappLink, telegramEnabled, telegramLink } = req.body;
 
+        const cleanWaLink = validateHttpsUrl(whatsappLink, Boolean(whatsappEnabled));
+        const cleanTgLink = validateHttpsUrl(telegramLink, Boolean(telegramEnabled));
+
         const updated = await SystemSetting.findOneAndUpdate(
             { key: 'GLOBAL_CONFIG' },
             {
                 $set: {
                     communityPopupEnabled: Boolean(communityPopupEnabled),
                     whatsappEnabled: Boolean(whatsappEnabled),
-                    whatsappLink: String(whatsappLink || '').trim(),
+                    whatsappLink: cleanWaLink,
                     telegramEnabled: Boolean(telegramEnabled),
-                    telegramLink: String(telegramLink || '').trim()
+                    telegramLink: cleanTgLink
                 }
             },
             { new: true, upsert: true }
         );
+
+        await logAdminAction(req, {
+            action: 'COMMUNITY_SETTINGS_UPDATE',
+            details: `Popup=${updated.communityPopupEnabled}, WA=${updated.whatsappEnabled}, TG=${updated.telegramEnabled}`
+        });
 
         res.json({
             message: 'Community settings updated successfully!',
             settings: updated
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_COMMUNITY_SETTINGS');
     }
 });
 
 app.patch('/api/admin/users/:id/status', adminAuth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
         const { status } = req.body;
         if (!['ACTIVE', 'SUSPENDED', 'LOCKED'].includes(status)) {
             return res.status(400).json({ error: 'Invalid status code.' });
@@ -1816,37 +2629,69 @@ app.patch('/api/admin/users/:id/status', adminAuth, async (req, res) => {
         if (!user) return res.status(404).json({ error: 'User not found' });
         if (user.role === 'SUPERADMIN') return res.status(403).json({ error: 'Cannot modify Super Admin status.' });
 
+        const previousStatus = user.status;
         user.status = status;
+        if (status === 'SUSPENDED') {
+            user.tokenVersion = (user.tokenVersion || 0) + 1;
+        }
         await user.save();
+
+        await logAdminAction(req, {
+            action: 'USER_STATUS_CHANGE',
+            targetUserId: user._id,
+            details: `Changed ${user.username} status from ${previousStatus} to ${status}`
+        });
+
         res.json({ message: `User status updated to ${status}.`, user });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_USER_STATUS');
     }
 });
 
 app.delete('/api/admin/users/:id', adminAuth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
         const user = await User.findById(req.params.id);
         if (!user) return res.status(404).json({ error: 'User not found' });
         if (user.role === 'SUPERADMIN') return res.status(403).json({ error: 'Cannot delete a Super Admin.' });
 
-        await User.findByIdAndDelete(req.params.id);
-        await ActivePackage.deleteMany({ userId: req.params.id });
-        await Notification.deleteMany({ userId: req.params.id });
-        await Ticket.deleteMany({ userId: req.params.id });
-        await Transaction.deleteMany({ userId: req.params.id });
-        await WeeklyClaim.deleteMany({ userId: req.params.id });
-        await ManualCreditAudit.deleteMany({ userId: req.params.id });
+        const deletedSummary = `${user.username} (${user.email})`;
+
+        await runWithTransaction(async (session) => {
+            await User.findByIdAndDelete(req.params.id, withSession(session));
+            await ActivePackage.deleteMany({ userId: req.params.id }, withSession(session));
+            await Notification.deleteMany({ userId: req.params.id }, withSession(session));
+            await Ticket.deleteMany({ userId: req.params.id }, withSession(session));
+            await Transaction.deleteMany({ userId: req.params.id }, withSession(session));
+            await WeeklyClaim.deleteMany({ userId: req.params.id }, withSession(session));
+            await ManualCreditAudit.deleteMany({ userId: req.params.id }, withSession(session));
+            await User.updateMany({ referredBy: req.params.id }, { $set: { referredBy: null } }, withSession(session));
+            await logAdminAction(
+                req,
+                {
+                    action: 'USER_DELETE',
+                    details: `Permanently deleted user ${deletedSummary} and all associated records`
+                },
+                session
+            );
+        });
 
         res.json({ message: 'User and all associated data permanently deleted.' });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_USER_DELETE');
     }
 });
 
 // SUPER ADMIN ONLY ROUTE
 app.patch('/api/admin/users/:id/role', superAdminAuth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
         const { role } = req.body;
         if (!['USER', 'ADMIN'].includes(role)) {
             return res.status(400).json({ error: 'Invalid role selected.' });
@@ -1856,11 +2701,20 @@ app.patch('/api/admin/users/:id/role', superAdminAuth, async (req, res) => {
         if (!user) return res.status(404).json({ error: 'User not found' });
         if (user.role === 'SUPERADMIN') return res.status(403).json({ error: 'Cannot modify Super Admin role.' });
 
+        const previousRole = user.role;
         user.role = role;
+        user.tokenVersion = (user.tokenVersion || 0) + 1;
         await user.save();
+
+        await logAdminAction(req, {
+            action: 'USER_ROLE_CHANGE',
+            targetUserId: user._id,
+            details: `Changed ${user.username} role from ${previousRole} to ${role}`
+        });
+
         res.json({ message: `User role successfully updated to ${role}.`, user });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_USER_ROLE');
     }
 });
 
@@ -1879,6 +2733,11 @@ app.put('/api/admin/payment-settings', adminAuth, async (req, res) => {
             nairaBankAccountName
         } = req.body;
 
+        const cleanUsdtAddress = String(usdtBep20Address || '').trim();
+        if (Boolean(usdtEnabled) && !isValidBep20Address(cleanUsdtAddress)) {
+            return res.status(400).json({ error: 'Platform USDT (BEP20) address must be a valid 42-character 0x address.' });
+        }
+
         const rateNum = Number(nairaExchangeRate);
         if (!isFinite(rateNum) || rateNum <= 0) {
             return res.status(400).json({ error: 'Exchange rate must be a valid positive number.' });
@@ -1888,12 +2747,17 @@ app.put('/api/admin/payment-settings', adminAuth, async (req, res) => {
         let resolvedBanks = currentSettings.nairaBankAccounts || [];
 
         if (Array.isArray(nairaBankAccounts) && nairaBankAccounts.length > 0) {
-            resolvedBanks = nairaBankAccounts;
+            resolvedBanks = nairaBankAccounts.map(b => ({
+                bankName: String(b.bankName || '').trim().slice(0, 100),
+                accountNumber: String(b.accountNumber || '').trim().slice(0, 40),
+                accountName: String(b.accountName || '').trim().slice(0, 120),
+                isActive: Boolean(b.isActive)
+            })).filter(b => b.bankName && b.accountNumber && b.accountName);
         } else if (nairaBankName && nairaBankAccountNumber && nairaBankAccountName) {
             resolvedBanks = [{
-                bankName: String(nairaBankName).trim(),
-                accountNumber: String(nairaBankAccountNumber).trim(),
-                accountName: String(nairaBankAccountName).trim(),
+                bankName: String(nairaBankName).trim().slice(0, 100),
+                accountNumber: String(nairaBankAccountNumber).trim().slice(0, 40),
+                accountName: String(nairaBankAccountName).trim().slice(0, 120),
                 isActive: true
             }];
         }
@@ -1905,11 +2769,11 @@ app.put('/api/admin/payment-settings', adminAuth, async (req, res) => {
             {
                 $set: {
                     usdtEnabled: Boolean(usdtEnabled),
-                    usdtBep20Address: String(usdtBep20Address || '').trim(),
+                    usdtBep20Address: cleanUsdtAddress,
                     usdtConfirmations: Math.max(1, Number(usdtConfirmations) || 12),
                     nairaDepositEnabled: Boolean(nairaDepositEnabled),
                     nairaExchangeRate: rateNum,
-                    nairaBankInstructions: String(nairaBankInstructions || 'Include your LTRIX Deposit Reference in the bank transfer narration.').trim(),
+                    nairaBankInstructions: String(nairaBankInstructions || 'Include your LTRIX Deposit Reference in the bank transfer narration.').trim().slice(0, 500),
                     nairaBankAccounts: resolvedBanks,
                     nairaBankName: primaryBank.bankName || '',
                     nairaBankAccountNumber: primaryBank.accountNumber || '',
@@ -1919,25 +2783,31 @@ app.put('/api/admin/payment-settings', adminAuth, async (req, res) => {
             { new: true, upsert: true }
         );
 
+        await logAdminAction(req, {
+            action: 'PAYMENT_SETTINGS_UPDATE',
+            details: `USDT=${updated.usdtEnabled} (${updated.usdtBep20Address}, ${updated.usdtConfirmations} confs), NGN=${updated.nairaDepositEnabled} (₦${updated.nairaExchangeRate}/$1, ${resolvedBanks.length} banks)`
+        });
+
         res.json({
             message: 'Payment & Bank configurations saved! Changes are now live on the member deposit screen.',
             settings: updated
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_PAYMENT_SETTINGS');
     }
 });
 
 app.get('/api/admin/users/search', adminAuth, async (req, res) => {
     try {
-        const q = String(req.query.q || '').trim();
+        const q = String(req.query.q || '').trim().slice(0, 100);
         if (!q) return res.json({ users: [] });
 
+        const safePattern = escapeRegex(q);
         const orFilters = [
-            { username: { $regex: q, $options: 'i' } },
-            { email: { $regex: q, $options: 'i' } }
+            { username: { $regex: safePattern, $options: 'i' } },
+            { email: { $regex: safePattern, $options: 'i' } }
         ];
-        if (mongoose.Types.ObjectId.isValid(q)) {
+        if (isValidObjectId(q)) {
             orFilters.push({ _id: q });
         }
 
@@ -1947,7 +2817,7 @@ app.get('/api/admin/users/search', adminAuth, async (req, res) => {
 
         res.json({ users });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_USER_SEARCH');
     }
 });
 
@@ -1962,7 +2832,7 @@ app.post('/api/admin/deposits/manual-credit', adminAuth, async (req, res) => {
             adminNote
         } = req.body;
 
-        if (!userId || !mongoose.Types.ObjectId.isValid(userId)) {
+        if (!userId || !isValidObjectId(userId)) {
             return res.status(400).json({ error: 'Valid target user is required.' });
         }
 
@@ -1971,23 +2841,38 @@ app.post('/api/admin/deposits/manual-credit', adminAuth, async (req, res) => {
             return res.status(400).json({ error: 'Specify a valid positive amount received.' });
         }
 
-        if (!adminNote || String(adminNote).trim().length < 5) {
+        const cleanNote = String(adminNote || '').trim().slice(0, 500);
+        if (cleanNote.length < 5) {
             return res.status(400).json({ error: 'An explanation or internal audit note (min 5 characters) is mandatory for manual credits.' });
         }
 
         const user = await User.findById(userId);
-        if (!user) return res.status(404).json({ target: 'Target user account not found.' });
+        if (!user) return res.status(404).json({ error: 'Target user account not found.' });
 
         const settings = await ensureSystemSettings();
-        const cleanRef = txidOrReference && String(txidOrReference).trim()
-            ? String(txidOrReference).trim()
-            : `MCRED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+        const normalizedEvmRef = normalizeEvmTxid(txidOrReference);
+        const cleanRef = normalizedEvmRef
+            ? normalizedEvmRef
+            : (txidOrReference && String(txidOrReference).trim())
+                ? String(txidOrReference).trim().slice(0, 120)
+                : `MCRED-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
 
-        const existingAudit = await ManualCreditAudit.findOne({ txidOrReference: cleanRef });
-        const existingTx = await Transaction.findOne({
-            $or: [{ txid: cleanRef }, { reference: cleanRef }],
-            status: { $in: ['COMPLETED', 'MANUALLY_CREDITED'] }
-        });
+        let existingAudit;
+        let existingTx;
+        if (normalizedEvmRef) {
+            const txidMatchRegex = new RegExp(`^(?:0x)?${normalizedEvmRef.slice(2)}$`, 'i');
+            existingAudit = await ManualCreditAudit.findOne({ txidOrReference: txidMatchRegex });
+            existingTx = await Transaction.findOne({
+                $or: [{ txid: txidMatchRegex }, { reference: txidMatchRegex }],
+                status: { $in: ['COMPLETED', 'MANUALLY_CREDITED'] }
+            });
+        } else {
+            existingAudit = await ManualCreditAudit.findOne({ txidOrReference: cleanRef });
+            existingTx = await Transaction.findOne({
+                $or: [{ txid: cleanRef }, { reference: cleanRef }],
+                status: { $in: ['COMPLETED', 'MANUALLY_CREDITED'] }
+            });
+        }
 
         if (existingAudit || existingTx) {
             return res.status(400).json({
@@ -2007,131 +2892,208 @@ app.post('/api/admin/deposits/manual-credit', adminAuth, async (req, res) => {
             return res.status(400).json({ error: 'Calculated USD credit amount is too small.' });
         }
 
-        const updatedUser = await User.findByIdAndUpdate(
-            user._id,
-            { $inc: { availableBalance: usdToCredit } },
-            { new: true }
-        );
-        if (updatedUser) {
-            updatedUser.availableBalance = round3(updatedUser.availableBalance);
-            await updatedUser.save();
-        }
+        const result = await runWithTransaction(async (session) => {
+            let txRecord;
+            try {
+                txRecord = await createDoc(
+                    Transaction,
+                    {
+                        userId: user._id,
+                        type: 'DEPOSIT',
+                        amount: usdToCredit,
+                        requestedAmount: usdToCredit,
+                        adjustedAmount: usdToCredit,
+                        fee: 0,
+                        netAmount: usdToCredit,
+                        paymentMethod: paymentMethod === 'NGN_BANK' ? 'NGN_BANK' : 'USDT_BEP20',
+                        paymentCurrency: paymentCurrency === 'NGN' ? 'NGN' : 'USDT',
+                        usdtNetwork: paymentMethod === 'USDT_BEP20' ? 'BEP20' : '',
+                        isUsdtDeposit: paymentMethod === 'USDT_BEP20',
+                        isNairaDeposit: paymentMethod === 'NGN_BANK',
+                        nairaRequestedAmount: paymentCurrency === 'NGN' ? rawAmount : 0,
+                        exchangeRateUsed: paymentCurrency === 'NGN' ? rate : 1,
+                        reference: cleanRef,
+                        txid: cleanRef,
+                        status: 'MANUALLY_CREDITED',
+                        creditedByAdmin: req.adminUsername,
+                        adminNote: cleanNote,
+                        description: `Manually Credited Deposit (${paymentCurrency === 'NGN' ? `₦${rawAmount.toLocaleString()} -> $${usdToCredit.toFixed(2)}` : `${usdToCredit.toFixed(3)} USDT`}) — Ref: ${cleanRef}`
+                    },
+                    session
+                );
+            } catch (txErr) {
+                if (txErr && txErr.code === 11000) {
+                    throw new HttpError(400, `Duplicate Prevention: TXID or Reference "${cleanRef}" has already been credited.`);
+                }
+                throw txErr;
+            }
 
-        const txRecord = await Transaction.create({
-            userId: user._id,
-            type: 'DEPOSIT',
-            amount: usdToCredit,
-            requestedAmount: usdToCredit,
-            adjustedAmount: usdToCredit,
-            fee: 0,
-            netAmount: usdToCredit,
-            paymentMethod: paymentMethod === 'NGN_BANK' ? 'NGN_BANK' : 'USDT_BEP20',
-            paymentCurrency: paymentCurrency === 'NGN' ? 'NGN' : 'USDT',
-            usdtNetwork: paymentMethod === 'USDT_BEP20' ? 'BEP20' : '',
-            isUsdtDeposit: paymentMethod === 'USDT_BEP20',
-            isNairaDeposit: paymentMethod === 'NGN_BANK',
-            nairaRequestedAmount: paymentCurrency === 'NGN' ? rawAmount : 0,
-            exchangeRateUsed: paymentCurrency === 'NGN' ? rate : 1,
-            reference: cleanRef,
-            txid: cleanRef,
-            status: 'MANUALLY_CREDITED',
-            creditedByAdmin: req.adminPhone,
-            adminNote: String(adminNote).trim(),
-            description: `Manually Credited Deposit (${paymentCurrency === 'NGN' ? `₦${rawAmount.toLocaleString()} -> $${usdToCredit.toFixed(2)}` : `${usdToCredit.toFixed(3)} USDT`}) — Ref: ${cleanRef}`
-        });
+            let auditEntry;
+            try {
+                auditEntry = await createDoc(
+                    ManualCreditAudit,
+                    {
+                        userId: user._id,
+                        transactionId: txRecord._id,
+                        usdAmountCredited: usdToCredit,
+                        rawAmountReceived: rawAmount,
+                        paymentCurrency: paymentCurrency === 'NGN' ? 'NGN' : 'USDT',
+                        paymentMethod: paymentMethod === 'NGN_BANK' ? 'NGN_BANK' : 'USDT_BEP20',
+                        txidOrReference: cleanRef,
+                        adminIdentifier: req.adminUsername,
+                        adminNote: cleanNote
+                    },
+                    session
+                );
+            } catch (auditErr) {
+                if (!session) {
+                    await Transaction.findByIdAndDelete(txRecord._id);
+                }
+                if (auditErr && auditErr.code === 11000) {
+                    throw new HttpError(400, `Duplicate Prevention: TXID or Reference "${cleanRef}" has already been credited.`);
+                }
+                throw auditErr;
+            }
 
-        const auditEntry = await ManualCreditAudit.create({
-            userId: user._id,
-            transactionId: txRecord._id,
-            usdAmountCredited: usdToCredit,
-            rawAmountReceived: rawAmount,
-            paymentCurrency: paymentCurrency === 'NGN' ? 'NGN' : 'USDT',
-            paymentMethod: paymentMethod === 'NGN_BANK' ? 'NGN_BANK' : 'USDT_BEP20',
-            txidOrReference: cleanRef,
-            adminIdentifier: req.adminPhone,
-            adminNote: String(adminNote).trim()
-        });
+            const updatedUser = await User.findByIdAndUpdate(
+                user._id,
+                buildBalanceIncPipeline(usdToCredit),
+                withSession(session, { new: true })
+            );
 
-        await Notification.create({
-            userId: user._id,
-            title: 'Deposit Manually Credited by Admin',
-            message: `Your wallet has been credited with $${usdToCredit.toFixed(3)} USD (${paymentMethod === 'NGN_BANK' ? 'NGN Bank Deposit' : 'USDT BEP20'}). Ref: ${cleanRef}.`
+            await createDoc(
+                Notification,
+                {
+                    userId: user._id,
+                    title: 'Deposit Manually Credited by Admin',
+                    message: `Your wallet has been credited with $${usdToCredit.toFixed(3)} USD (${paymentMethod === 'NGN_BANK' ? 'NGN Bank Deposit' : 'USDT BEP20'}). Ref: ${cleanRef}.`
+                },
+                session
+            );
+
+            await logAdminAction(
+                req,
+                {
+                    action: 'MANUAL_CREDIT',
+                    targetUserId: user._id,
+                    details: `Credited $${usdToCredit.toFixed(3)} USD to ${user.username} (${paymentMethod === 'NGN_BANK' ? 'NGN_BANK' : 'USDT_BEP20'}, Ref: ${cleanRef}). Note: ${cleanNote}`
+                },
+                session
+            );
+
+            return { txRecord, auditEntry, updatedUser };
         });
 
         res.json({
             message: `Successfully credited $${usdToCredit.toFixed(3)} USD to ${user.username} (Status: MANUALLY_CREDITED).`,
-            transaction: txRecord,
-            auditEntry,
-            newBalance: updatedUser ? updatedUser.availableBalance : user.availableBalance
+            transaction: result.txRecord,
+            auditEntry: result.auditEntry,
+            newBalance: result.updatedUser ? result.updatedUser.availableBalance : user.availableBalance
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_MANUAL_CREDIT');
     }
 });
 
 app.post('/api/admin/deposits/:id/decision', adminAuth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid deposit ID.' });
+        }
+
         const { decision, adminNote } = req.body;
         if (!['APPROVE', 'REJECT'].includes(decision)) {
             return res.status(400).json({ error: 'Invalid decision.' });
         }
 
+        const cleanNote = adminNote ? String(adminNote).trim().slice(0, 500) : '';
         const newStatus = decision === 'APPROVE' ? 'COMPLETED' : 'REJECTED';
         const updateData = {
             status: newStatus,
-            creditedByAdmin: req.adminPhone
+            creditedByAdmin: req.adminUsername
         };
-        if (adminNote) updateData.adminNote = adminNote;
+        if (cleanNote) updateData.adminNote = cleanNote;
 
-        const tx = await Transaction.findOneAndUpdate(
-            {
-                _id: req.params.id,
-                type: 'DEPOSIT',
-                status: { $in: ['PENDING', 'PROCESSING'] }
-            },
-            { $set: updateData },
-            { new: true }
-        );
-
-        if (!tx) {
-            const checkTx = await Transaction.findById(req.params.id);
-            if (!checkTx || checkTx.type !== 'DEPOSIT') {
-                return res.status(404).json({ error: 'Deposit transaction not found.' });
-            }
-            return res.status(400).json({ error: `Deposit is already ${checkTx.status}.` });
-        }
-
-        if (decision === 'APPROVE') {
-            const user = await User.findByIdAndUpdate(
-                tx.userId,
-                { $inc: { availableBalance: tx.amount } },
-                { new: true }
+        const message = await runWithTransaction(async (session) => {
+            const tx = await Transaction.findOneAndUpdate(
+                {
+                    _id: req.params.id,
+                    type: 'DEPOSIT',
+                    status: { $in: ['PENDING', 'PROCESSING'] }
+                },
+                { $set: updateData },
+                withSession(session, { new: true })
             );
 
-            if (user) {
-                user.availableBalance = round3(user.availableBalance);
-                await user.save();
+            if (!tx) {
+                const checkTx = await Transaction.findById(req.params.id).session(session);
+                if (!checkTx || checkTx.type !== 'DEPOSIT') {
+                    throw new HttpError(404, 'Deposit transaction not found.');
+                }
+                throw new HttpError(400, `Deposit is already ${checkTx.status}.`);
+            }
 
-                await Notification.create({
-                    userId: user._id,
-                    title: 'Deposit Approved & Credited!',
-                    message: `Your deposit of $${tx.amount.toFixed(2)} USD (Ref: ${tx.reference}) has been approved and credited to your wallet.`
-                });
+            if (decision === 'APPROVE') {
+                const user = await User.findByIdAndUpdate(
+                    tx.userId,
+                    buildBalanceIncPipeline(tx.amount),
+                    withSession(session, { new: true })
+                );
+
+                if (user) {
+                    await createDoc(
+                        Notification,
+                        {
+                            userId: user._id,
+                            title: 'Deposit Approved & Credited!',
+                            message: `Your deposit of $${tx.amount.toFixed(2)} USD (Ref: ${tx.reference}) has been approved and credited to your wallet.`
+                        },
+                        session
+                    );
+                }
+
+                await logAdminAction(
+                    req,
+                    {
+                        action: 'DEPOSIT_APPROVE',
+                        targetUserId: tx.userId,
+                        details: `Approved deposit ${tx.reference} for $${tx.amount.toFixed(2)} USD${cleanNote ? `. Note: ${cleanNote}` : ''}`
+                    },
+                    session
+                );
+
+                return `Deposit ${tx.reference} approved and $${tx.amount.toFixed(2)} credited!`;
+            } else {
+                const user = await User.findById(tx.userId).session(session);
+                if (user) {
+                    await createDoc(
+                        Notification,
+                        {
+                            userId: user._id,
+                            title: 'Deposit Request Rejected',
+                            message: `Your deposit request (${tx.reference}) was rejected.${cleanNote ? ' Note: ' + cleanNote : ''}`
+                        },
+                        session
+                    );
+                }
+
+                await logAdminAction(
+                    req,
+                    {
+                        action: 'DEPOSIT_REJECT',
+                        targetUserId: tx.userId,
+                        details: `Rejected deposit ${tx.reference} ($${tx.amount.toFixed(2)} USD)${cleanNote ? `. Note: ${cleanNote}` : ''}`
+                    },
+                    session
+                );
+
+                return `Deposit ${tx.reference} marked as REJECTED.`;
             }
-            return res.json({ message: `Deposit ${tx.reference} approved and $${tx.amount.toFixed(2)} credited!` });
-        } else {
-            const user = await User.findById(tx.userId);
-            if (user) {
-                await Notification.create({
-                    userId: user._id,
-                    title: 'Deposit Request Rejected',
-                    message: `Your deposit request (${tx.reference}) was rejected.${adminNote ? ' Note: ' + adminNote : ''}`
-                });
-            }
-            return res.json({ message: `Deposit ${tx.reference} marked as REJECTED.` });
-        }
+        });
+
+        return res.json({ message });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_DEPOSIT_DECISION');
     }
 });
 
@@ -2140,7 +3102,13 @@ app.post('/api/admin/hot-window', adminAuth, async (req, res) => {
         const { forceHotWindowOpen, resetSlots, verifiedPromotionalBudget } = req.body;
         const update = {};
         if (forceHotWindowOpen !== undefined) update.forceHotWindowOpen = Boolean(forceHotWindowOpen);
-        if (verifiedPromotionalBudget !== undefined) update.verifiedPromotionalBudget = Number(verifiedPromotionalBudget);
+        if (verifiedPromotionalBudget !== undefined) {
+            const parsedBudget = Number(verifiedPromotionalBudget);
+            if (!isFinite(parsedBudget) || parsedBudget < 0) {
+                return res.status(400).json({ error: 'Promotional budget must be a valid non-negative number.' });
+            }
+            update.verifiedPromotionalBudget = round2(parsedBudget);
+        }
 
         const settings = await SystemSetting.findOneAndUpdate(
             { key: 'GLOBAL_CONFIG' },
@@ -2152,152 +3120,240 @@ app.post('/api/admin/hot-window', adminAuth, async (req, res) => {
             await PackagePlan.updateMany({ category: 'HOT' }, { $set: { slotsClaimed: 0 } });
         }
 
+        await logAdminAction(req, {
+            action: 'HOT_WINDOW_UPDATE',
+            details: `ForceOpen=${settings.forceHotWindowOpen}, PromoBudget=$${settings.verifiedPromotionalBudget.toFixed(2)}, ResetSlots=${Boolean(resetSlots)}`
+        });
+
         res.json({
             message: `Settings updated (${settings.forceHotWindowOpen ? 'FORCE OPEN' : 'AUTO SUNDAY'})${resetSlots ? ' & Slots Reset!' : ''}`,
             settings
         });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_HOT_WINDOW');
     }
 });
 
 app.post('/api/admin/withdrawals/:id/decision', adminAuth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid withdrawal ID.' });
+        }
+
         const { decision, payoutTxid } = req.body;
         if (!['APPROVE', 'REJECT'].includes(decision)) {
             return res.status(400).json({ error: 'Invalid decision' });
         }
 
+        const cleanPayoutTxid = payoutTxid ? String(payoutTxid).trim().slice(0, 120) : '';
         const updateData = {
             status: decision === 'APPROVE' ? 'COMPLETED' : 'REJECTED',
-            creditedByAdmin: req.adminPhone
+            creditedByAdmin: req.adminUsername
         };
-        if (decision === 'APPROVE' && payoutTxid && String(payoutTxid).trim()) {
-            updateData.txid = String(payoutTxid).trim();
+        if (decision === 'APPROVE' && cleanPayoutTxid) {
+            updateData.txid = cleanPayoutTxid;
         }
 
-        const tx = await Transaction.findOneAndUpdate(
-            {
-                _id: req.params.id,
-                type: 'WITHDRAWAL',
-                status: 'PENDING'
-            },
-            { $set: updateData },
-            { new: true }
-        );
-
-        if (!tx) {
-            return res.status(400).json({ error: 'Pending withdrawal not found' });
-        }
-
-        const netPayout = round2(tx.amount - tx.fee);
-
-        if (decision === 'APPROVE') {
-            const user = await User.findByIdAndUpdate(
-                tx.userId,
-                { $inc: { totalWithdrawals: netPayout } },
-                { new: true }
-            );
-            const targetAddr = tx.withdrawalAddress || (user ? user.usdtWithdrawalAddress : '');
-
-            if (user) {
-                user.totalWithdrawals = round2(user.totalWithdrawals);
-                await user.save();
-
-                await Notification.create({
-                    userId: user._id,
-                    title: 'USDT (BEP20) Withdrawal Approved & Sent!',
-                    message: `Your withdrawal of ${netPayout.toFixed(2)} USDT (after 5% fee) has been sent to your BEP20 wallet (${targetAddr}).`
-                });
-            }
-            return res.json({ message: `USDT (BEP20) Withdrawal of ${netPayout.toFixed(2)} USDT marked as COMPLETED!` });
-        } else {
-            const user = await User.findByIdAndUpdate(
-                tx.userId,
-                { $inc: { availableBalance: tx.amount } },
-                { new: true }
+        const message = await runWithTransaction(async (session) => {
+            const tx = await Transaction.findOneAndUpdate(
+                {
+                    _id: req.params.id,
+                    type: 'WITHDRAWAL',
+                    status: 'PENDING'
+                },
+                { $set: updateData },
+                withSession(session, { new: true })
             );
 
-            if (user) {
-                user.availableBalance = round3(user.availableBalance);
-                await user.save();
-
-                await Notification.create({
-                    userId: user._id,
-                    title: 'Withdrawal Rejected & Refunded',
-                    message: `Your withdrawal request of $${tx.amount.toFixed(2)} USDT was rejected and refunded to your available balance.`
-                });
+            if (!tx) {
+                throw new HttpError(400, 'Pending withdrawal not found');
             }
-            return res.json({ message: 'Withdrawal rejected and funds returned to member balance' });
-        }
+
+            const netPayout = round2(tx.amount - tx.fee);
+
+            if (decision === 'APPROVE') {
+                const user = await User.findByIdAndUpdate(
+                    tx.userId,
+                    [
+                        {
+                            $set: {
+                                totalWithdrawals: {
+                                    $round: [{ $add: [{ $ifNull: ['$totalWithdrawals', 0] }, netPayout] }, 2]
+                                }
+                            }
+                        }
+                    ],
+                    withSession(session, { new: true })
+                );
+                const targetAddr = tx.withdrawalAddress || (user ? user.usdtWithdrawalAddress : '');
+
+                if (user) {
+                    await createDoc(
+                        Notification,
+                        {
+                            userId: user._id,
+                            title: 'USDT (BEP20) Withdrawal Approved & Sent!',
+                            message: `Your withdrawal of ${netPayout.toFixed(2)} USDT (after 5% fee) has been sent to your BEP20 wallet (${targetAddr}).`
+                        },
+                        session
+                    );
+                }
+
+                await logAdminAction(
+                    req,
+                    {
+                        action: 'WITHDRAWAL_APPROVE',
+                        targetUserId: tx.userId,
+                        details: `Approved withdrawal ${tx.reference} (${netPayout.toFixed(2)} USDT net to ${targetAddr})${cleanPayoutTxid ? `, TXID: ${cleanPayoutTxid}` : ''}`
+                    },
+                    session
+                );
+
+                return `USDT (BEP20) Withdrawal of ${netPayout.toFixed(2)} USDT marked as COMPLETED!`;
+            } else {
+                const user = await User.findByIdAndUpdate(
+                    tx.userId,
+                    buildBalanceIncPipeline(tx.amount),
+                    withSession(session, { new: true })
+                );
+
+                if (user) {
+                    await createDoc(
+                        Notification,
+                        {
+                            userId: user._id,
+                            title: 'Withdrawal Rejected & Refunded',
+                            message: `Your withdrawal request of $${tx.amount.toFixed(2)} USDT was rejected and refunded to your available balance.`
+                        },
+                        session
+                    );
+                }
+
+                await logAdminAction(
+                    req,
+                    {
+                        action: 'WITHDRAWAL_REJECT',
+                        targetUserId: tx.userId,
+                        details: `Rejected withdrawal ${tx.reference} and refunded $${tx.amount.toFixed(2)} USD`
+                    },
+                    session
+                );
+
+                return 'Withdrawal rejected and funds returned to member balance';
+            }
+        });
+
+        return res.json({ message });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_WITHDRAWAL_DECISION');
     }
 });
 
 app.patch('/api/admin/packages/:id', adminAuth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid package ID.' });
+        }
+
         const { isLocked, purchaseLimit, totalSlots, resetClaimed } = req.body;
         const updateFields = {};
 
         if (isLocked !== undefined) updateFields.isLocked = Boolean(isLocked);
         if (purchaseLimit !== undefined) updateFields.purchaseLimit = Math.max(1, Number(purchaseLimit) || 1);
-        if (totalSlots !== undefined) updateFields.totalSlots = Number(totalSlots);
+        if (totalSlots !== undefined) updateFields.totalSlots = Math.max(0, Number(totalSlots) || 0);
         if (resetClaimed) updateFields.slotsClaimed = 0;
 
         const plan = await PackagePlan.findByIdAndUpdate(req.params.id, updateFields, { new: true });
+        if (!plan) return res.status(404).json({ error: 'Package not found' });
+
+        await logAdminAction(req, {
+            action: 'PACKAGE_UPDATE',
+            details: `Updated ${plan.category} $${plan.price} Package (locked=${plan.isLocked}, limit=${plan.purchaseLimit}, slots=${plan.slotsClaimed}/${plan.totalSlots})`
+        });
+
         res.json({ message: `${plan.category} $${plan.price} Package updated`, plan });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_PACKAGE_UPDATE');
     }
 });
 
 app.post('/api/admin/users/:id/reward', adminAuth, async (req, res) => {
     try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid user ID.' });
+        }
+
         const amount = round2(Number(req.body.amount));
-        const note = req.body.note || 'LTRIX Verified Weekly Promotional Reward';
-        if (!amount || amount <= 0) return res.status(400).json({ error: 'Enter a valid positive reward amount' });
+        const note = String(req.body.note || 'LTRIX Verified Weekly Promotional Reward').trim().slice(0, 300);
+        if (!isFinite(amount) || amount <= 0) return res.status(400).json({ error: 'Enter a valid positive reward amount' });
 
-        const user = await User.findByIdAndUpdate(
-            req.params.id,
-            { $inc: { availableBalance: amount } },
-            { new: true }
-        );
-        if (!user) return res.status(404).json({ error: 'User not found' });
+        const creditedUser = await runWithTransaction(async (session) => {
+            const user = await User.findByIdAndUpdate(
+                req.params.id,
+                buildBalanceIncPipeline(amount),
+                withSession(session, { new: true })
+            );
+            if (!user) throw new HttpError(404, 'User not found');
 
-        user.availableBalance = round3(user.availableBalance);
-        await user.save();
+            await createDoc(
+                Transaction,
+                {
+                    userId: user._id,
+                    type: 'WEEKLY_REWARD',
+                    amount,
+                    fee: 0,
+                    netAmount: amount,
+                    description: note,
+                    creditedByAdmin: req.adminUsername,
+                    status: 'COMPLETED'
+                },
+                session
+            );
 
-        await Transaction.create({
-            userId: user._id,
-            type: 'WEEKLY_REWARD',
-            amount,
-            fee: 0,
-            netAmount: amount,
-            description: note,
-            status: 'COMPLETED'
+            await createDoc(
+                Notification,
+                {
+                    userId: user._id,
+                    title: 'Weekly Promotional Reward Credited!',
+                    message: `You received a $${amount.toFixed(2)} USD reward: ${note}`
+                },
+                session
+            );
+
+            await logAdminAction(
+                req,
+                {
+                    action: 'USER_REWARD',
+                    targetUserId: user._id,
+                    details: `Credited promotional reward of $${amount.toFixed(2)} USD to ${user.username}. Note: ${note}`
+                },
+                session
+            );
+
+            return user;
         });
 
-        await Notification.create({
-            userId: user._id,
-            title: 'Weekly Promotional Reward Credited!',
-            message: `You received a $${amount.toFixed(2)} USD reward: ${note}`
-        });
-
-        res.json({ message: `Credited $${amount.toFixed(2)} to ${user.username}` });
+        res.json({ message: `Credited $${amount.toFixed(2)} to ${creditedUser.username}` });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_USER_REWARD');
     }
 });
 
 app.post('/api/admin/tickets/:id/reply', adminAuth, async (req, res) => {
     try {
-        const { adminReply } = req.body;
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid ticket ID.' });
+        }
+
+        const adminReply = String(req.body.adminReply || '').trim().slice(0, 2000);
+        if (!adminReply) return res.status(400).json({ error: 'Reply message is required.' });
+
         const ticket = await Ticket.findByIdAndUpdate(
             req.params.id,
             { adminReply, status: 'RESOLVED' },
             { new: true }
         );
+        if (!ticket) return res.status(404).json({ error: 'Ticket not found' });
 
         await Notification.create({
             userId: ticket.userId,
@@ -2305,9 +3361,15 @@ app.post('/api/admin/tickets/:id/reply', adminAuth, async (req, res) => {
             message: `LTRIX Support Reply: ${adminReply}`
         });
 
+        await logAdminAction(req, {
+            action: 'TICKET_REPLY',
+            targetUserId: ticket.userId,
+            details: `Resolved ticket ${ticket.ticketRef || ticket._id}`
+        });
+
         res.json({ message: 'Ticket resolved and member notified', ticket });
     } catch (err) {
-        res.status(500).json({ error: err.message });
+        return handleRouteError(res, err, 'ADMIN_TICKET_REPLY');
     }
 });
 
@@ -2332,59 +3394,72 @@ cron.schedule('* * * * *', async () => {
             const isCompleting = nextDayCount >= pkg.durationDays;
             const nextScheduledPayout = new Date(pkg.nextPayoutAt.getTime() + 24 * 60 * 60 * 1000);
 
-            // Atomically advance package state so overlapping ticks cannot double-credit
-            const claimedPkg = await ActivePackage.findOneAndUpdate(
-                {
-                    _id: pkg._id,
-                    status: 'ACTIVE',
-                    daysCredited: pkg.daysCredited,
-                    nextPayoutAt: pkg.nextPayoutAt
-                },
-                {
-                    $set: {
-                        daysCredited: nextDayCount,
-                        status: isCompleting ? 'COMPLETED' : 'ACTIVE',
-                        nextPayoutAt: nextScheduledPayout
+            try {
+                await runWithTransaction(async (session) => {
+                    const claimedPkg = await ActivePackage.findOneAndUpdate(
+                        {
+                            _id: pkg._id,
+                            status: 'ACTIVE',
+                            daysCredited: pkg.daysCredited,
+                            nextPayoutAt: pkg.nextPayoutAt
+                        },
+                        {
+                            $set: {
+                                daysCredited: nextDayCount,
+                                status: isCompleting ? 'COMPLETED' : 'ACTIVE',
+                                nextPayoutAt: nextScheduledPayout
+                            }
+                        },
+                        withSession(session, { new: true })
+                    );
+
+                    if (!claimedPkg) return;
+
+                    const label = claimedPkg.category === 'HOT' ? '🔥 HOT' : 'LTRIX';
+
+                    await User.findByIdAndUpdate(
+                        claimedPkg.userId,
+                        buildBalanceIncPipeline(claimedPkg.dailyIncome),
+                        withSession(session, { new: true })
+                    );
+
+                    await createDoc(
+                        Transaction,
+                        {
+                            userId: claimedPkg.userId,
+                            type: 'DAILY_INCOME',
+                            amount: claimedPkg.dailyIncome,
+                            fee: 0,
+                            netAmount: claimedPkg.dailyIncome,
+                            description: `${label} Daily Income (Day ${claimedPkg.daysCredited}/${claimedPkg.durationDays}) - $${claimedPkg.price} Package`
+                        },
+                        session
+                    );
+
+                    if (isCompleting) {
+                        await createDoc(
+                            Notification,
+                            {
+                                userId: claimedPkg.userId,
+                                title: `${label} Package Completed`,
+                                message: `Your $${claimedPkg.price} package has completed all ${claimedPkg.durationDays} payout cycles.`
+                            },
+                            session
+                        );
+                    } else {
+                        await createDoc(
+                            Notification,
+                            {
+                                userId: claimedPkg.userId,
+                                title: `${label} Daily Income Credited`,
+                                message: `$${claimedPkg.dailyIncome.toFixed(2)} credited for Day ${claimedPkg.daysCredited}/${claimedPkg.durationDays} of your $${claimedPkg.price} package.`
+                            },
+                            session
+                        );
                     }
-                },
-                { new: true }
-            );
-
-            if (!claimedPkg) continue;
-
-            const label = claimedPkg.category === 'HOT' ? '🔥 HOT' : 'LTRIX';
-
-            const updatedUser = await User.findByIdAndUpdate(
-                claimedPkg.userId,
-                { $inc: { availableBalance: claimedPkg.dailyIncome } },
-                { new: true }
-            );
-            if (updatedUser) {
-                updatedUser.availableBalance = round3(updatedUser.availableBalance);
-                await updatedUser.save();
-            }
-
-            await Transaction.create({
-                userId: claimedPkg.userId,
-                type: 'DAILY_INCOME',
-                amount: claimedPkg.dailyIncome,
-                fee: 0,
-                netAmount: claimedPkg.dailyIncome,
-                description: `${label} Daily Income (Day ${claimedPkg.daysCredited}/${claimedPkg.durationDays}) - $${claimedPkg.price} Package`
-            });
-
-            if (isCompleting) {
-                await Notification.create({
-                    userId: claimedPkg.userId,
-                    title: `${label} Package Completed`,
-                    message: `Your $${claimedPkg.price} package has completed all ${claimedPkg.durationDays} payout cycles.`
                 });
-            } else {
-                await Notification.create({
-                    userId: claimedPkg.userId,
-                    title: `${label} Daily Income Credited`,
-                    message: `$${claimedPkg.dailyIncome.toFixed(2)} credited for Day ${claimedPkg.daysCredited}/${claimedPkg.durationDays} of your $${claimedPkg.price} package.`
-                });
+            } catch (pkgErr) {
+                console.error(`Error crediting daily payout for package ${pkg._id}:`, pkgErr);
             }
         }
     } catch (err) {
