@@ -189,6 +189,10 @@ function isValidBep20Address(addr) {
     return /^0x[a-fA-F0-9]{40}$/.test(String(addr || '').trim());
 }
 
+function isValidGmailAddress(email) {
+    return /^[a-z0-9._%+-]+@gmail\.com$/i.test(String(email || '').trim());
+}
+
 function isValidObjectId(id) {
     return mongoose.Types.ObjectId.isValid(id);
 }
@@ -578,7 +582,17 @@ mongoose.connect(process.env.MONGO_URI)
 
 const userSchema = new mongoose.Schema({
     username: { type: String, required: true, unique: true, trim: true },
-    email: { type: String, required: true, unique: true, lowercase: true },
+    email: {
+        type: String,
+        required: true,
+        unique: true,
+        lowercase: true,
+        trim: true,
+        validate: {
+            validator: (v) => isValidGmailAddress(v),
+            message: 'Only @gmail.com email addresses are accepted on this platform.'
+        }
+    },
     phone: { type: String, default: '' },
     passwordHash: { type: String, required: true },
     tokenVersion: { type: Number, default: 0 },
@@ -1225,8 +1239,8 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
         }
 
         const cleanEmail = String(email).toLowerCase().trim();
-        if (!/^[^\s@<>'"]+@[^\s@<>'"]+\.[^\s@<>'"]+$/.test(cleanEmail)) {
-            return res.status(400).json({ error: 'Please provide a valid email address.' });
+        if (!isValidGmailAddress(cleanEmail)) {
+            return res.status(400).json({ error: 'Only @gmail.com email addresses are accepted on this platform.' });
         }
 
         const rawPassword = String(password);
@@ -1319,6 +1333,10 @@ app.post('/api/auth/login', loginLimiter, async (req, res) => {
             return res.json({ role: 'SUPERADMIN', username: expectedAdminUsername });
         }
 
+        if (loginInput.includes('@') && !isValidGmailAddress(loginInput)) {
+            return res.status(400).json({ error: 'Only @gmail.com email addresses are accepted on this platform.' });
+        }
+
         const user = await User.findOne({
             $or: [
                 { email: loginInput.toLowerCase() },
@@ -1354,6 +1372,10 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
         const identifier = String(req.body.identifier || '').trim();
         if (!identifier) {
             return res.status(400).json({ error: 'Please enter your registered Email or Username.' });
+        }
+
+        if (identifier.includes('@') && !isValidGmailAddress(identifier)) {
+            return res.status(400).json({ error: 'Only @gmail.com email addresses are accepted on this platform.' });
         }
 
         const user = await User.findOne({
@@ -1411,6 +1433,10 @@ app.post('/api/auth/reset-password', passwordResetLimiter, async (req, res) => {
 
         if (!identifier || !otp || !newPassword) {
             return res.status(400).json({ error: 'All fields (Account, 6-digit OTP, and New Password) are required.' });
+        }
+
+        if (identifier.includes('@') && !isValidGmailAddress(identifier)) {
+            return res.status(400).json({ error: 'Only @gmail.com email addresses are accepted on this platform.' });
         }
 
         if (newPassword.length < 8 || newPassword.length > 128) {

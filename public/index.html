@@ -371,8 +371,10 @@
                                     class="w-full p-3 rounded-lg bg-slate-800 border border-slate-700 text-base focus:border-emerald-500 focus:outline-none" />
                             </div>
                             <div>
-                                <label class="block text-xs text-slate-400 mb-1">Email Address</label>
-                                <input type="email" id="email" placeholder="you@example.com"
+                                <label class="block text-xs text-slate-400 mb-1">Email Address (Gmail Only)</label>
+                                <input type="email" id="email" placeholder="you@gmail.com"
+                                    pattern="^[a-zA-Z0-9._%+-]+@gmail\.com$"
+                                    title="Only @gmail.com email addresses are accepted"
                                     class="w-full p-3 rounded-lg bg-slate-800 border border-slate-700 text-base focus:border-emerald-500 focus:outline-none" />
                             </div>
                             <div>
@@ -1375,7 +1377,6 @@
             <div id="admin-users-list" class="space-y-3 max-h-96 overflow-y-auto pr-1 text-[10px] sm:text-xs"></div>
         </div>
     </div>
-
     <!-- JS Logic -->
     <script>
         function escapeHtml(str) {
@@ -1764,9 +1765,13 @@
                     }
 
                     const username = document.getElementById('username').value.trim();
-                    const email = document.getElementById('email').value.trim();
+                    const email = document.getElementById('email').value.trim().toLowerCase();
                     const phone = document.getElementById('phone').value.trim();
                     const referralCode = document.getElementById('referralCode').value.trim();
+
+                    if (!/^[a-z0-9._%+-]+@gmail\.com$/i.test(email)) {
+                        throw new Error('Only @gmail.com email addresses are accepted on this platform.');
+                    }
 
                     const data = await apiCall('/api/auth/register', 'POST', { username, email, phone, password, referralCode });
 
