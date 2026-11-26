@@ -612,6 +612,7 @@ const userSchema = new mongoose.Schema({
 
 const packagePlanSchema = new mongoose.Schema({
     category: { type: String, enum: ['STANDARD', 'HOT'], default: 'STANDARD' },
+    name: { type: String, default: '' },
     price: { type: Number, required: true },
     dailyIncome: { type: Number, required: true },
     durationDays: { type: Number, required: true },
@@ -670,6 +671,7 @@ const activePackageSchema = new mongoose.Schema({
     userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true },
     planId: { type: mongoose.Schema.Types.ObjectId, ref: 'PackagePlan', required: true },
     category: { type: String, enum: ['STANDARD', 'HOT'], default: 'STANDARD' },
+    packageName: { type: String, default: '' },
     purchaseSlotIndex: { type: Number },
     price: Number,
     dailyIncome: Number,
@@ -883,62 +885,30 @@ async function seedPackages() {
 
         await PackagePlan.updateMany({ category: { $exists: false } }, { $set: { category: 'STANDARD' } });
 
-        const standardPlans = [
-            { category: 'STANDARD', price: 8, dailyIncome: 2, durationDays: 5, totalPayout: 10, defaultLimit: 1, defaultLocked: false },
-            { category: 'STANDARD', price: 10, dailyIncome: 3, durationDays: 5, totalPayout: 15, defaultLimit: 1, defaultLocked: false },
-            { category: 'STANDARD', price: 30, dailyIncome: 5, durationDays: 10, totalPayout: 50, defaultLimit: 2, defaultLocked: false },
-            { category: 'STANDARD', price: 50, dailyIncome: 8, durationDays: 10, totalPayout: 80, defaultLimit: 2, defaultLocked: false },
-            { category: 'STANDARD', price: 80, dailyIncome: 10, durationDays: 10, totalPayout: 100, defaultLimit: 2, defaultLocked: false },
-            { category: 'STANDARD', price: 100, dailyIncome: 15, durationDays: 10, totalPayout: 150, defaultLimit: 2, defaultLocked: false },
-            { category: 'STANDARD', price: 200, dailyIncome: 5, durationDays: 90, totalPayout: 450, defaultLimit: 1, defaultLocked: true },
-            { category: 'STANDARD', price: 300, dailyIncome: 10, durationDays: 90, totalPayout: 900, defaultLimit: 1, defaultLocked: true }
-        ];
-
-        for (const plan of standardPlans) {
-            await PackagePlan.findOneAndUpdate(
-                { category: 'STANDARD', price: plan.price },
-                {
-                    $set: {
-                        dailyIncome: plan.dailyIncome,
-                        durationDays: plan.durationDays,
-                        totalPayout: plan.totalPayout
-                    },
-                    $setOnInsert: {
-                        purchaseLimit: plan.defaultLimit,
-                        isLocked: plan.defaultLocked,
-                        totalSlots: 0,
-                        slotsClaimed: 0
-                    }
-                },
-                { upsert: true, new: true }
-            );
+        const existingStandardCount = await PackagePlan.countDocuments({ category: 'STANDARD' });
+        if (existingStandardCount === 0) {
+            const standardPlans = [
+                { category: 'STANDARD', name: '$8 Package', price: 8, dailyIncome: 2, durationDays: 5, totalPayout: 10, purchaseLimit: 1, isLocked: false, totalSlots: 0, slotsClaimed: 0 },
+                { category: 'STANDARD', name: '$10 Package', price: 10, dailyIncome: 3, durationDays: 5, totalPayout: 15, purchaseLimit: 1, isLocked: false, totalSlots: 0, slotsClaimed: 0 },
+                { category: 'STANDARD', name: '$30 Package', price: 30, dailyIncome: 5, durationDays: 10, totalPayout: 50, purchaseLimit: 2, isLocked: false, totalSlots: 0, slotsClaimed: 0 },
+                { category: 'STANDARD', name: '$50 Package', price: 50, dailyIncome: 8, durationDays: 10, totalPayout: 80, purchaseLimit: 2, isLocked: false, totalSlots: 0, slotsClaimed: 0 },
+                { category: 'STANDARD', name: '$80 Package', price: 80, dailyIncome: 10, durationDays: 10, totalPayout: 100, purchaseLimit: 2, isLocked: false, totalSlots: 0, slotsClaimed: 0 },
+                { category: 'STANDARD', name: '$100 Package', price: 100, dailyIncome: 15, durationDays: 10, totalPayout: 150, purchaseLimit: 2, isLocked: false, totalSlots: 0, slotsClaimed: 0 },
+                { category: 'STANDARD', name: '$200 Package', price: 200, dailyIncome: 5, durationDays: 90, totalPayout: 450, purchaseLimit: 1, isLocked: true, totalSlots: 0, slotsClaimed: 0 },
+                { category: 'STANDARD', name: '$300 Package', price: 300, dailyIncome: 10, durationDays: 90, totalPayout: 900, purchaseLimit: 1, isLocked: true, totalSlots: 0, slotsClaimed: 0 }
+            ];
+            await PackagePlan.insertMany(standardPlans);
         }
 
-        const hotPlans = [
-            { category: 'HOT', price: 30, dailyIncome: 10, durationDays: 4, totalPayout: 40, defaultLimit: 1, defaultSlots: 25 },
-            { category: 'HOT', price: 50, dailyIncome: 11, durationDays: 7, totalPayout: 77, defaultLimit: 1, defaultSlots: 20 },
-            { category: 'HOT', price: 100, dailyIncome: 15, durationDays: 15, totalPayout: 225, defaultLimit: 1, defaultSlots: 15 },
-            { category: 'HOT', price: 200, dailyIncome: 20, durationDays: 20, totalPayout: 400, defaultLimit: 1, defaultSlots: 10 }
-        ];
-
-        for (const plan of hotPlans) {
-            await PackagePlan.findOneAndUpdate(
-                { category: 'HOT', price: plan.price },
-                {
-                    $set: {
-                        dailyIncome: plan.dailyIncome,
-                        durationDays: plan.durationDays,
-                        totalPayout: plan.totalPayout
-                    },
-                    $setOnInsert: {
-                        purchaseLimit: plan.defaultLimit,
-                        isLocked: false,
-                        totalSlots: plan.defaultSlots,
-                        slotsClaimed: 0
-                    }
-                },
-                { upsert: true, new: true }
-            );
+        const existingHotCount = await PackagePlan.countDocuments({ category: 'HOT' });
+        if (existingHotCount === 0) {
+            const hotPlans = [
+                { category: 'HOT', name: '$30 Package', price: 30, dailyIncome: 10, durationDays: 4, totalPayout: 40, purchaseLimit: 1, isLocked: false, totalSlots: 25, slotsClaimed: 0 },
+                { category: 'HOT', name: '$50 Package', price: 50, dailyIncome: 11, durationDays: 7, totalPayout: 77, purchaseLimit: 1, isLocked: false, totalSlots: 20, slotsClaimed: 0 },
+                { category: 'HOT', name: '$100 Package', price: 100, dailyIncome: 15, durationDays: 15, totalPayout: 225, purchaseLimit: 1, isLocked: false, totalSlots: 15, slotsClaimed: 0 },
+                { category: 'HOT', name: '$200 Package', price: 200, dailyIncome: 20, durationDays: 20, totalPayout: 400, purchaseLimit: 1, isLocked: false, totalSlots: 10, slotsClaimed: 0 }
+            ];
+            await PackagePlan.insertMany(hotPlans);
         }
 
         console.log('LTRIX Standard and Sunday HOT packages synced.');
@@ -1664,7 +1634,6 @@ app.get('/api/dashboard', auth, async (req, res) => {
         return handleRouteError(res, err, 'DASHBOARD');
     }
 });
-
 // ==========================================================
 // 5. USDT BEP20 UNIQUE 3-DECIMAL DEPOSIT & NGN BANK DEPOSIT
 // ==========================================================
@@ -2358,6 +2327,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
 
         const netBalanceDelta = round3(-plan.price + plan.dailyIncome);
         const labelPrefix = plan.category === 'HOT' ? '🔥 HOT' : 'LTRIX';
+        const pkgDisplayName = (plan.name && plan.name.trim()) ? plan.name.trim() : `$${plan.price} Package`;
 
         await runWithTransaction(async (session) => {
             const user = await User.findOneAndUpdate(
@@ -2408,6 +2378,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
                         userId: user._id,
                         planId: plan._id,
                         category: plan.category,
+                        packageName: pkgDisplayName,
                         purchaseSlotIndex,
                         price: plan.price,
                         dailyIncome: plan.dailyIncome,
@@ -2440,7 +2411,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
                     amount: plan.price,
                     fee: 0,
                     netAmount: -plan.price,
-                    description: `Activated ${labelPrefix} $${plan.price} Package`
+                    description: `Activated ${labelPrefix} ${pkgDisplayName} ($${plan.price})`
                 },
                 session
             );
@@ -2453,7 +2424,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
                     amount: plan.dailyIncome,
                     fee: 0,
                     netAmount: plan.dailyIncome,
-                    description: `Immediate Day 1/${plan.durationDays} reward for ${labelPrefix} $${plan.price} Package`
+                    description: `Immediate Day 1/${plan.durationDays} reward for ${labelPrefix} ${pkgDisplayName}`
                 },
                 session
             );
@@ -2463,7 +2434,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
                 {
                     userId: user._id,
                     title: `${labelPrefix} Package Activated!`,
-                    message: `Your $${plan.price} ${plan.category === 'HOT' ? 'Sunday Hot Plan' : 'package'} is active! Day 1 reward of $${plan.dailyIncome} was credited immediately.`
+                    message: `Your ${pkgDisplayName} ($${plan.price}) ${plan.category === 'HOT' ? 'Sunday Hot Plan' : 'package'} is active! Day 1 reward of $${plan.dailyIncome} was credited immediately.`
                 },
                 session
             );
@@ -2497,7 +2468,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
                             amount: commission,
                             fee: 0,
                             netAmount: commission,
-                            description: `6% LTRIX Referral Bonus from ${user.username}'s ${labelPrefix} $${plan.price} package`
+                            description: `6% LTRIX Referral Bonus from ${user.username}'s ${labelPrefix} ${pkgDisplayName} ($${plan.price})`
                         },
                         session
                     );
@@ -2516,7 +2487,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
         });
 
         res.json({
-            message: `${labelPrefix} $${plan.price} Package activated! Day 1 reward ($${plan.dailyIncome}) credited immediately.`
+            message: `${labelPrefix} ${pkgDisplayName} activated! Day 1 reward ($${plan.dailyIncome}) credited immediately.`
         });
     } catch (err) {
         return handleRouteError(res, err, 'PACKAGE_PURCHASE');
@@ -3281,23 +3252,57 @@ app.patch('/api/admin/packages/:id', adminAuth, async (req, res) => {
             return res.status(400).json({ error: 'Invalid package ID.' });
         }
 
-        const { isLocked, purchaseLimit, totalSlots, resetClaimed } = req.body;
+        const existingPlan = await PackagePlan.findById(req.params.id);
+        if (!existingPlan) return res.status(404).json({ error: 'Package not found' });
+
+        const { name, price, dailyIncome, durationDays, isLocked, purchaseLimit, totalSlots, resetClaimed } = req.body;
         const updateFields = {};
 
+        if (name !== undefined) {
+            updateFields.name = String(name).trim().slice(0, 60);
+        }
+        if (price !== undefined) {
+            const parsedPrice = round2(Number(price));
+            if (!Number.isFinite(parsedPrice) || parsedPrice <= 0) {
+                return res.status(400).json({ error: 'Package amount must be a valid positive number.' });
+            }
+            updateFields.price = parsedPrice;
+        }
+        if (dailyIncome !== undefined) {
+            const parsedDaily = round2(Number(dailyIncome));
+            if (!Number.isFinite(parsedDaily) || parsedDaily <= 0) {
+                return res.status(400).json({ error: 'Daily income must be a valid positive number.' });
+            }
+            updateFields.dailyIncome = parsedDaily;
+        }
+        if (durationDays !== undefined) {
+            const parsedDays = Math.floor(Number(durationDays));
+            if (!Number.isFinite(parsedDays) || parsedDays < 1) {
+                return res.status(400).json({ error: 'Duration must be at least 1 day.' });
+            }
+            updateFields.durationDays = parsedDays;
+        }
+
+        if (updateFields.dailyIncome !== undefined || updateFields.durationDays !== undefined) {
+            const effDaily = updateFields.dailyIncome ?? existingPlan.dailyIncome;
+            const effDays = updateFields.durationDays ?? existingPlan.durationDays;
+            updateFields.totalPayout = round2(effDaily * effDays);
+        }
+
         if (isLocked !== undefined) updateFields.isLocked = Boolean(isLocked);
-        if (purchaseLimit !== undefined) updateFields.purchaseLimit = Math.max(1, Number(purchaseLimit) || 1);
-        if (totalSlots !== undefined) updateFields.totalSlots = Math.max(0, Number(totalSlots) || 0);
+        if (purchaseLimit !== undefined) updateFields.purchaseLimit = Math.max(1, Math.floor(Number(purchaseLimit)) || 1);
+        if (totalSlots !== undefined) updateFields.totalSlots = Math.max(0, Math.floor(Number(totalSlots)) || 0);
         if (resetClaimed) updateFields.slotsClaimed = 0;
 
-        const plan = await PackagePlan.findByIdAndUpdate(req.params.id, updateFields, { new: true });
-        if (!plan) return res.status(404).json({ error: 'Package not found' });
+        const plan = await PackagePlan.findByIdAndUpdate(req.params.id, { $set: updateFields }, { new: true });
+        const displayName = (plan.name && plan.name.trim()) ? plan.name.trim() : `$${plan.price} Package`;
 
         await logAdminAction(req, {
             action: 'PACKAGE_UPDATE',
-            details: `Updated ${plan.category} $${plan.price} Package (locked=${plan.isLocked}, limit=${plan.purchaseLimit}, slots=${plan.slotsClaimed}/${plan.totalSlots})`
+            details: `Updated ${plan.category} "${displayName}" ($${plan.price}, daily=$${plan.dailyIncome}, days=${plan.durationDays}, locked=${plan.isLocked}, limit=${plan.purchaseLimit}, slots=${plan.slotsClaimed}/${plan.totalSlots})`
         });
 
-        res.json({ message: `${plan.category} $${plan.price} Package updated`, plan });
+        res.json({ message: `${plan.category} "${displayName}" updated successfully`, plan });
     } catch (err) {
         return handleRouteError(res, err, 'ADMIN_PACKAGE_UPDATE');
     }

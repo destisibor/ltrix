@@ -119,6 +119,77 @@
         </div>
     </div>
 
+    <!-- Edit Package Modal -->
+    <div id="edit-package-modal"
+        class="fixed inset-0 z-[10000] hidden items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+        <div
+            class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden modal-anim-enter">
+            <div class="p-4 sm:p-5 border-b border-slate-800 bg-slate-800/50 flex justify-between items-center">
+                <h3 id="edit-pkg-modal-title" class="text-base sm:text-lg font-bold text-indigo-400">📦 Edit Package
+                </h3>
+                <button type="button" onclick="closeEditPackageModal()"
+                    class="text-slate-400 hover:text-white text-sm">✕</button>
+            </div>
+            <form id="edit-package-form" onsubmit="submitEditPackage(event)" class="p-4 sm:p-5 space-y-3 text-xs">
+                <input type="hidden" id="edit-pkg-id" />
+                <input type="hidden" id="edit-pkg-category" />
+
+                <div>
+                    <label class="block text-slate-400 mb-1">Package Name</label>
+                    <input type="text" id="edit-pkg-name" maxlength="60" placeholder="e.g. Starter Package"
+                        class="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-slate-400 mb-1">Amount / Price ($)</label>
+                        <input type="number" id="edit-pkg-price" step="0.01" min="0.01" required
+                            class="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                    </div>
+                    <div>
+                        <label class="block text-slate-400 mb-1">Daily Income ($)</label>
+                        <input type="number" id="edit-pkg-daily" step="0.01" min="0.01" required
+                            oninput="updateEditPkgPayoutPreview()"
+                            class="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                    </div>
+                </div>
+
+                <div class="grid grid-cols-2 gap-3">
+                    <div>
+                        <label class="block text-slate-400 mb-1">Duration (Days)</label>
+                        <input type="number" id="edit-pkg-duration" step="1" min="1" required
+                            oninput="updateEditPkgPayoutPreview()"
+                            class="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                    </div>
+                    <div>
+                        <label class="block text-slate-400 mb-1">Purchase Limit</label>
+                        <input type="number" id="edit-pkg-limit" step="1" min="1" required
+                            class="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                    </div>
+                </div>
+
+                <div id="edit-pkg-slots-wrapper" class="hidden">
+                    <label class="block text-slate-400 mb-1">Total Slots (Hot Plan)</label>
+                    <input type="number" id="edit-pkg-slots" step="1" min="0"
+                        class="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-orange-500" />
+                </div>
+
+                <div class="p-2.5 rounded-lg bg-slate-950 border border-slate-800 flex justify-between items-center">
+                    <span class="text-slate-400">Calculated Total Payout:</span>
+                    <strong id="edit-pkg-payout-preview" class="text-emerald-400 font-mono">$0.00</strong>
+                </div>
+
+                <div class="pt-2 flex justify-end gap-2">
+                    <button type="button" onclick="closeEditPackageModal()"
+                        class="px-4 py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold transition-colors">Cancel</button>
+                    <button type="submit" id="btn-save-pkg"
+                        class="px-4 py-2 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold transition-colors">Save
+                        Changes</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- Community Invitation Modal -->
     <div id="community-popup-modal"
         class="fixed inset-0 z-[10000] hidden items-center justify-center bg-black/80 backdrop-blur-sm p-4">
@@ -1471,6 +1542,7 @@
         let currentTxFilter = 'ALL';
         let dashboardData = null;
         let adminActiveUserId = null;
+        let adminPackagesMap = {};
         let dashboardRefreshInterval = null;
 
         // Cookie-backed in-memory session state (no JWTs in localStorage)
@@ -2070,7 +2142,7 @@
 
                                 <!-- Top Row -->
                                 <div class="flex justify-between items-start relative z-10">
-                                    <p class="font-bold text-white tracking-widest text-[10px] sm:text-xs uppercase drop-shadow-md leading-none">${isHot ? '🔥 HOT PLAN' : 'LTRIX STANDARD'}</p>
+                                    <p class="font-bold text-white tracking-widest text-[10px] sm:text-xs uppercase drop-shadow-md leading-none">${escapeHtml((p.name && p.name.trim()) ? p.name.trim() : (isHot ? '🔥 HOT PLAN' : 'LTRIX STANDARD'))}</p>
                                     ${isHot ? `<span class="text-[9px] bg-black/40 text-white px-1.5 py-0.5 rounded backdrop-blur-sm leading-none">${Number(slotsLeft)} Left</span>` : ''}
                                 </div>
 
@@ -2147,7 +2219,7 @@
                     return `
                         <div class="bg-slate-800/50 p-2.5 sm:p-3 rounded-lg border border-slate-700 flex flex-col sm:flex-row justify-between sm:items-center gap-2">
                             <div>
-                                <p class="font-bold text-white text-[10px] sm:text-xs">${p.category === 'HOT' ? '🔥 HOT' : 'STD'} $${Number(p.price)} Pkg</p>
+                                <p class="font-bold text-white text-[10px] sm:text-xs">${p.category === 'HOT' ? '🔥 HOT' : 'STD'} ${escapeHtml(p.packageName || `$${Number(p.price)} Pkg`)}</p>
                                 <p class="text-slate-400 text-[9px] sm:text-[11px]">Day ${Number(p.daysCredited)}/${Number(p.durationDays)} • $${Number(p.dailyIncome)}/day</p>
                             </div>
                             <div class="text-left sm:text-right">
@@ -2661,12 +2733,19 @@
                     </div>
                 `).join('') || '<p class="text-slate-500 text-center py-2">No open tickets.</p>';
 
+                adminPackagesMap = {};
+                [...(data.standardPlans || []), ...(data.hotPlans || [])].forEach(p => {
+                    adminPackagesMap[p._id] = p;
+                });
+
                 // Render Standard Packages
-                document.getElementById('admin-standard-packages-list').innerHTML = data.standardPlans.map(p => `
+                document.getElementById('admin-standard-packages-list').innerHTML = data.standardPlans.map(p => {
+                    const pkgTitle = (p.name && p.name.trim()) ? p.name.trim() : `$${Number(p.price)} Package`;
+                    return `
                     <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
                         <div>
-                            <p class="font-bold text-white text-[11px] sm:text-xs">$${Number(p.price)} Package</p>
-                            <p class="text-slate-400 text-[10px] sm:text-[11px]">Daily: $${Number(p.dailyIncome)} | ${Number(p.durationDays)} Days</p>
+                            <p class="font-bold text-white text-[11px] sm:text-xs">${escapeHtml(pkgTitle)}</p>
+                            <p class="text-slate-400 text-[10px] sm:text-[11px]">Amount: $${Number(p.price)} | Daily: $${Number(p.dailyIncome)} | ${Number(p.durationDays)} Days</p>
                             <p class="text-amber-400 mt-1 text-[10px]">Limit: ${Number(p.purchaseLimit)} per user</p>
                         </div>
                         <div class="flex items-center gap-2 w-full sm:w-auto justify-between sm:justify-end">
@@ -2675,18 +2754,21 @@
                                 <button data-id="${escapeHtml(p._id)}" onclick="togglePackageLock(this.dataset.id, ${Boolean(p.isLocked)})" class="px-2.5 py-1.5 ${p.isLocked ? 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30' : 'bg-rose-500/20 text-rose-300 border border-rose-500/30 hover:bg-rose-500/30'} rounded text-[10px] font-bold transition-colors">
                                     ${p.isLocked ? 'Unlock' : 'Lock'}
                                 </button>
-                                <button data-id="${escapeHtml(p._id)}" onclick="editPackageLimit(this.dataset.id, ${Number(p.purchaseLimit)})" class="px-2.5 py-1.5 bg-slate-800 text-slate-300 hover:bg-slate-700 rounded text-[10px] border border-slate-700 transition-colors">Edit Limit</button>
+                                <button data-id="${escapeHtml(p._id)}" onclick="openEditPackageModal(this.dataset.id)" class="px-2.5 py-1.5 bg-slate-800 text-slate-300 hover:bg-slate-700 rounded text-[10px] border border-slate-700 transition-colors">Edit</button>
                             </div>
                         </div>
                     </div>
-                `).join('');
+                    `;
+                }).join('');
 
                 // Render Hot Packages
-                document.getElementById('admin-hot-packages-list').innerHTML = data.hotPlans.map(p => `
+                document.getElementById('admin-hot-packages-list').innerHTML = data.hotPlans.map(p => {
+                    const pkgTitle = (p.name && p.name.trim()) ? p.name.trim() : `$${Number(p.price)} Package`;
+                    return `
                     <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col sm:flex-row justify-between items-start sm:items-center gap-2">
                         <div>
-                            <p class="font-bold text-white text-[11px] sm:text-xs">$${Number(p.price)} Package</p>
-                            <p class="text-slate-400 text-[10px] sm:text-[11px]">Daily: $${Number(p.dailyIncome)} | ${Number(p.durationDays)} Days</p>
+                            <p class="font-bold text-white text-[11px] sm:text-xs">${escapeHtml(pkgTitle)}</p>
+                            <p class="text-slate-400 text-[10px] sm:text-[11px]">Amount: $${Number(p.price)} | Daily: $${Number(p.dailyIncome)} | ${Number(p.durationDays)} Days</p>
                             <p class="text-amber-400 mt-1 text-[10px]">Limit: ${Number(p.purchaseLimit)} per user</p>
                             <p class="text-sky-400 mt-0.5 text-[10px]">Slots: ${Number(p.slotsClaimed)} / ${Number(p.totalSlots)}</p>
                         </div>
@@ -2698,12 +2780,13 @@
                                 </button>
                             </div>
                             <div class="flex gap-1 mt-1">
-                                <button data-id="${escapeHtml(p._id)}" onclick="editHotPackage(this.dataset.id, ${Number(p.purchaseLimit)}, ${Number(p.totalSlots)})" class="flex-1 px-2 py-1 bg-slate-800 text-slate-300 hover:bg-slate-700 rounded text-[10px] border border-slate-700 transition-colors">Edit</button>
+                                <button data-id="${escapeHtml(p._id)}" onclick="openEditPackageModal(this.dataset.id)" class="flex-1 px-2 py-1 bg-slate-800 text-slate-300 hover:bg-slate-700 rounded text-[10px] border border-slate-700 transition-colors">Edit</button>
                                 <button data-id="${escapeHtml(p._id)}" onclick="resetPackageSlots(this.dataset.id)" class="flex-1 px-2 py-1 bg-orange-500/20 text-orange-300 border border-orange-500/30 hover:bg-orange-500/30 rounded text-[10px] transition-colors">Reset Slots</button>
                             </div>
                         </div>
                     </div>
-                `).join('');
+                    `;
+                }).join('');
 
                 // Render Users
                 const currentAdminRole = role;
@@ -2925,6 +3008,85 @@
                 loadAdminData();
             } catch (err) {
                 showToast(err.message, 'error');
+            }
+        }
+
+        function openEditPackageModal(planId) {
+            const plan = adminPackagesMap[planId];
+            if (!plan) return showToast('Package data not found.', 'error');
+
+            document.getElementById('edit-pkg-id').value = plan._id;
+            document.getElementById('edit-pkg-category').value = plan.category;
+            document.getElementById('edit-pkg-modal-title').innerText =
+                plan.category === 'HOT' ? '🔥 Edit Hot Package' : '💎 Edit Standard Package';
+            document.getElementById('edit-pkg-name').value = (plan.name && plan.name.trim()) ? plan.name.trim() : `$${Number(plan.price)} Package`;
+            document.getElementById('edit-pkg-price').value = Number(plan.price);
+            document.getElementById('edit-pkg-daily').value = Number(plan.dailyIncome);
+            document.getElementById('edit-pkg-duration').value = Number(plan.durationDays);
+            document.getElementById('edit-pkg-limit').value = Number(plan.purchaseLimit);
+
+            const slotsWrapper = document.getElementById('edit-pkg-slots-wrapper');
+            const slotsInput = document.getElementById('edit-pkg-slots');
+            if (plan.category === 'HOT') {
+                slotsWrapper.classList.remove('hidden');
+                slotsInput.required = true;
+                slotsInput.value = Number(plan.totalSlots || 0);
+            } else {
+                slotsWrapper.classList.add('hidden');
+                slotsInput.required = false;
+                slotsInput.value = '';
+            }
+
+            updateEditPkgPayoutPreview();
+
+            const modal = document.getElementById('edit-package-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function closeEditPackageModal() {
+            const modal = document.getElementById('edit-package-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+        }
+
+        function updateEditPkgPayoutPreview() {
+            const daily = parseFloat(document.getElementById('edit-pkg-daily').value) || 0;
+            const days = parseInt(document.getElementById('edit-pkg-duration').value) || 0;
+            document.getElementById('edit-pkg-payout-preview').innerText = `$${(daily * days).toFixed(2)}`;
+        }
+
+        async function submitEditPackage(e) {
+            e.preventDefault();
+            const planId = document.getElementById('edit-pkg-id').value;
+            const category = document.getElementById('edit-pkg-category').value;
+
+            const payload = {
+                name: document.getElementById('edit-pkg-name').value.trim(),
+                price: parseFloat(document.getElementById('edit-pkg-price').value),
+                dailyIncome: parseFloat(document.getElementById('edit-pkg-daily').value),
+                durationDays: parseInt(document.getElementById('edit-pkg-duration').value),
+                purchaseLimit: parseInt(document.getElementById('edit-pkg-limit').value)
+            };
+
+            if (category === 'HOT') {
+                payload.totalSlots = parseInt(document.getElementById('edit-pkg-slots').value);
+            }
+
+            const btn = document.getElementById('btn-save-pkg');
+            btn.disabled = true;
+            btn.innerText = 'Saving...';
+
+            try {
+                const data = await apiCall(`/api/admin/packages/${planId}`, 'PATCH', payload);
+                showToast(data.message || 'Package updated.', 'success');
+                closeEditPackageModal();
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerText = 'Save Changes';
             }
         }
 
