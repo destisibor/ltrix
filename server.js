@@ -503,6 +503,14 @@ const passwordResetLimiter = rateLimit({
     legacyHeaders: false
 });
 
+const signupVerifyLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 10,
+    message: { error: 'Too many verification attempts. Please try again in 15 minutes.' },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
 const usdtRequestLimiter = rateLimit({
     windowMs: 60 * 60 * 1000,
     max: 15,
@@ -609,6 +617,18 @@ const userSchema = new mongoose.Schema({
     resetPasswordAttempts: { type: Number, default: 0 },
     createdAt: { type: Date, default: Date.now }
 });
+
+const pendingRegistrationSchema = new mongoose.Schema({
+    username: { type: String, required: true, trim: true },
+    email: { type: String, required: true, unique: true, lowercase: true, trim: true },
+    phone: { type: String, default: '' },
+    passwordHash: { type: String, required: true },
+    referralCode: { type: String, default: '' },
+    otpHash: { type: String, required: true },
+    attempts: { type: Number, default: 0 },
+    expiresAt: { type: Date, required: true }
+});
+pendingRegistrationSchema.index({ expiresAt: 1 }, { expireAfterSeconds: 0 });
 
 const packagePlanSchema = new mongoose.Schema({
     category: { type: String, enum: ['STANDARD', 'HOT'], default: 'STANDARD' },
@@ -827,6 +847,7 @@ const ticketSchema = new mongoose.Schema({
 });
 
 const User = mongoose.model('User', userSchema);
+const PendingRegistration = mongoose.model('PendingRegistration', pendingRegistrationSchema);
 const PackagePlan = mongoose.model('PackagePlan', packagePlanSchema);
 const SystemSetting = mongoose.model('SystemSetting', systemSettingSchema);
 const WeeklyClaim = mongoose.model('WeeklyClaim', weeklyClaimSchema);
@@ -1228,20 +1249,110 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
         });
         if (existing) return res.status(400).json({ error: 'Username or email already in use' });
 
-        let referrer = null;
-        if (referralCode) {
-            referrer = await User.findOne({ referralCode: String(referralCode).trim().toUpperCase() });
+        const passwordHash = await bcrypt.hash(rawPassword, 12);
+        const otp = String(crypto.randomInt(100000, 1000000));
+        const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+        const expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+
+        await PendingRegistration.findOneAndUpdate(
+            { email: cleanEmail },
+            {
+                $set: {
+                    username: cleanUsername,
+                    email: cleanEmail,
+                    phone: phone ? String(phone).trim().slice(0, 30) : '',
+                    passwordHash,
+                    referralCode: referralCode ? String(referralCode).trim().toUpperCase() : '',
+                    otpHash,
+                    attempts: 0,
+                    expiresAt
+                }
+            },
+            { upsert: true, new: true }
+        );
+
+        const safeUsername = escapeHtml(cleanUsername);
+        const emailHtml = `
+            <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #0f172a; color: #f8fafc; padding: 24px; border-radius: 12px; border: 1px solid #1e293b;">
+                <h2 style="color: #34d399; margin-top: 0;">💎 Verify Your LTRIX Email</h2>
+                <p style="color: #cbd5e1; font-size: 14px;">Hello <strong>${safeUsername}</strong>,</p>
+                <p style="color: #cbd5e1; font-size: 14px;">Enter the 6-digit verification code below to complete your LTRIX registration. This code expires in <strong>15 minutes</strong>:</p>
+                <div style="background: #020617; border: 1px solid #10b981; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+                    <span style="font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #34d399; font-family: monospace;">${otp}</span>
+                </div>
+                <p style="color: #94a3b8; font-size: 12px;">If you did not request this signup, you can safely ignore this email.</p>
+            </div>
+        `;
+
+        await sendResendEmail({
+            to: cleanEmail,
+            subject: 'LTRIX Email Verification Code',
+            html: emailHtml
+        });
+
+        res.json({
+            requiresVerification: true,
+            email: cleanEmail,
+            message: `A 6-digit verification code has been sent to ${cleanEmail}.`
+        });
+    } catch (err) {
+        console.error('Register OTP Error:', err.response?.data || err.message);
+        return res.status(500).json({
+            error: 'Unable to send verification email right now. Please try again later.'
+        });
+    }
+});
+
+app.post('/api/auth/verify-signup', signupVerifyLimiter, async (req, res) => {
+    try {
+        const cleanEmail = String(req.body.email || '').toLowerCase().trim();
+        const otp = String(req.body.otp || '').trim();
+
+        if (!cleanEmail || !otp) {
+            return res.status(400).json({ error: 'Email and 6-digit verification code are required.' });
         }
 
-        const passwordHash = await bcrypt.hash(rawPassword, 12);
-        const cleanUser = cleanUsername.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
+        const pending = await PendingRegistration.findOne({
+            email: cleanEmail,
+            expiresAt: { $gt: new Date() }
+        });
+
+        if (!pending) {
+            return res.status(400).json({ error: 'Verification code expired or not found. Please register again.' });
+        }
+
+        const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+        if (!safeCompare(otpHash, pending.otpHash)) {
+            pending.attempts = (pending.attempts || 0) + 1;
+            if (pending.attempts >= 5) {
+                await PendingRegistration.deleteOne({ _id: pending._id });
+                return res.status(400).json({ error: 'Too many invalid attempts. Please register again.' });
+            }
+            await pending.save();
+            return res.status(400).json({ error: 'Invalid 6-digit verification code.' });
+        }
+
+        const existing = await User.findOne({
+            $or: [{ email: pending.email }, { username: pending.username }]
+        });
+        if (existing) {
+            await PendingRegistration.deleteOne({ _id: pending._id });
+            return res.status(400).json({ error: 'Username or email is already in use.' });
+        }
+
+        let referrer = null;
+        if (pending.referralCode) {
+            referrer = await User.findOne({ referralCode: pending.referralCode });
+        }
+
+        const cleanUser = pending.username.toUpperCase().replace(/[^A-Z0-9]/g, '').slice(0, 5);
         const myRefCode = `LTRIX-${cleanUser}${crypto.randomInt(100, 1000)}`;
 
         const user = await User.create({
-            username: cleanUsername,
-            email: cleanEmail,
-            phone: phone ? String(phone).trim().slice(0, 30) : '',
-            passwordHash,
+            username: pending.username,
+            email: pending.email,
+            phone: pending.phone,
+            passwordHash: pending.passwordHash,
             tokenVersion: 0,
             referralCode: myRefCode,
             referredBy: referrer ? referrer._id : null,
@@ -1249,10 +1360,12 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
             status: 'ACTIVE'
         });
 
+        await PendingRegistration.deleteOne({ _id: pending._id });
+
         await Notification.create({
             userId: user._id,
             title: 'Welcome to LTRIX',
-            message: `Your LTRIX account is active. Your unique referral code is ${myRefCode}.`
+            message: `Your email is verified and your LTRIX account is active. Your unique referral code is ${myRefCode}.`
         });
 
         if (referrer) {
@@ -1270,7 +1383,54 @@ app.post('/api/auth/register', registerLimiter, async (req, res) => {
         if (err && err.code === 11000) {
             return res.status(400).json({ error: 'Username or email already in use' });
         }
-        return handleRouteError(res, err, 'REGISTER');
+        return handleRouteError(res, err, 'VERIFY_SIGNUP');
+    }
+});
+
+app.post('/api/auth/resend-signup-otp', signupVerifyLimiter, async (req, res) => {
+    try {
+        const cleanEmail = String(req.body.email || '').toLowerCase().trim();
+        if (!cleanEmail) {
+            return res.status(400).json({ error: 'Email address is required.' });
+        }
+
+        const pending = await PendingRegistration.findOne({
+            email: cleanEmail,
+            expiresAt: { $gt: new Date() }
+        });
+
+        if (!pending) {
+            return res.status(400).json({ error: 'No pending registration found. Please submit the signup form again.' });
+        }
+
+        const otp = String(crypto.randomInt(100000, 1000000));
+        pending.otpHash = crypto.createHash('sha256').update(otp).digest('hex');
+        pending.attempts = 0;
+        pending.expiresAt = new Date(Date.now() + 15 * 60 * 1000);
+        await pending.save();
+
+        const safeUsername = escapeHtml(pending.username);
+        const emailHtml = `
+            <div style="font-family: Arial, sans-serif; max-width: 480px; margin: 0 auto; background: #0f172a; color: #f8fafc; padding: 24px; border-radius: 12px; border: 1px solid #1e293b;">
+                <h2 style="color: #34d399; margin-top: 0;">💎 New LTRIX Verification Code</h2>
+                <p style="color: #cbd5e1; font-size: 14px;">Hello <strong>${safeUsername}</strong>,</p>
+                <p style="color: #cbd5e1; font-size: 14px;">Here is your new 6-digit verification code. It expires in <strong>15 minutes</strong>:</p>
+                <div style="background: #020617; border: 1px solid #10b981; border-radius: 8px; padding: 16px; text-align: center; margin: 20px 0;">
+                    <span style="font-size: 28px; font-weight: bold; letter-spacing: 6px; color: #34d399; font-family: monospace;">${otp}</span>
+                </div>
+            </div>
+        `;
+
+        await sendResendEmail({
+            to: pending.email,
+            subject: 'LTRIX Email Verification Code (Resent)',
+            html: emailHtml
+        });
+
+        res.json({ message: `A new 6-digit code has been sent to ${pending.email}.` });
+    } catch (err) {
+        console.error('Resend Signup OTP Error:', err.response?.data || err.message);
+        return res.status(500).json({ error: 'Unable to resend verification email right now.' });
     }
 });
 

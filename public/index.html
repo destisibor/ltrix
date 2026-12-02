@@ -314,6 +314,43 @@
         </div>
     </div>
 
+    <!-- Verify Signup Email Modal -->
+    <div id="verify-signup-modal"
+        class="fixed inset-0 z-[10000] hidden items-center justify-center bg-black/80 backdrop-blur-sm p-4">
+        <div
+            class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-md overflow-hidden modal-anim-enter">
+            <div class="p-4 sm:p-5 border-b border-slate-800 bg-slate-800/50 flex justify-between items-center">
+                <h3 class="text-base sm:text-lg font-bold text-emerald-400">✉️ Verify Your Email</h3>
+                <button type="button" onclick="closeVerifySignupModal()"
+                    class="text-slate-400 hover:text-white text-sm">✕</button>
+            </div>
+            <form id="verify-signup-form" onsubmit="submitVerifySignup(event)" class="p-4 sm:p-5 space-y-4">
+                <input type="hidden" id="verify-signup-email" />
+                <p class="text-xs text-slate-300">
+                    We sent a 6-digit verification code to <strong id="verify-signup-email-display"
+                        class="text-emerald-400"></strong>. Enter it below to activate your account.
+                </p>
+                <div>
+                    <label class="block text-xs text-slate-400 mb-1">6-Digit Verification Code</label>
+                    <input type="text" id="verify-signup-otp" required maxlength="6" placeholder="123456"
+                        class="w-full p-3 rounded-lg bg-slate-950 border border-slate-700 text-amber-400 font-mono tracking-widest text-center text-lg focus:outline-none focus:border-emerald-500" />
+                </div>
+                <div class="flex justify-between items-center text-xs">
+                    <span class="text-slate-400">Didn't receive the code?</span>
+                    <button type="button" id="btn-resend-signup-otp" onclick="resendSignupOtp()"
+                        class="text-emerald-400 hover:underline font-semibold">Resend Code</button>
+                </div>
+                <div class="flex justify-end gap-3 pt-2">
+                    <button type="button" onclick="closeVerifySignupModal()"
+                        class="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 font-bold text-xs transition-colors">Cancel</button>
+                    <button type="submit" id="btn-verify-signup"
+                        class="flex-1 py-2.5 rounded-lg bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-extrabold text-xs transition-colors">Verify
+                        & Create Account</button>
+                </div>
+            </form>
+        </div>
+    </div>
+
     <!-- Hamburger Sidebar Overlay -->
     <div id="mobile-menu-overlay" class="fixed inset-0 bg-black/60 z-[10000] hidden backdrop-blur-sm transition-opacity"
         onclick="toggleMobileMenu()"></div>
@@ -1847,19 +1884,79 @@
 
                     const data = await apiCall('/api/auth/register', 'POST', { username, email, phone, password, referralCode });
 
-                    isAuthenticated = true;
-                    role = data.role;
-                    currentView = 'USER';
-                    localStorage.setItem('ltrix_view', 'USER');
-
-                    showToast('Account created successfully!', 'success');
-                    showApp();
+                    if (data.requiresVerification) {
+                        showToast(data.message, 'info');
+                        openVerifySignupModal(data.email || email);
+                    }
                 }
             } catch (err) {
                 showToast(err.message, 'error');
             } finally {
                 btn.innerHTML = originalText;
                 btn.disabled = false;
+            }
+        }
+
+        function openVerifySignupModal(email) {
+            document.getElementById('verify-signup-email').value = email;
+            document.getElementById('verify-signup-email-display').innerText = email;
+            document.getElementById('verify-signup-otp').value = '';
+            const modal = document.getElementById('verify-signup-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+            document.getElementById('verify-signup-otp').focus();
+        }
+
+        function closeVerifySignupModal() {
+            const modal = document.getElementById('verify-signup-modal');
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+            document.getElementById('verify-signup-otp').value = '';
+        }
+
+        async function submitVerifySignup(e) {
+            e.preventDefault();
+            const email = document.getElementById('verify-signup-email').value.trim();
+            const otp = document.getElementById('verify-signup-otp').value.trim();
+            const btn = document.getElementById('btn-verify-signup');
+
+            btn.disabled = true;
+            btn.innerText = 'Verifying...';
+
+            try {
+                const data = await apiCall('/api/auth/verify-signup', 'POST', { email, otp });
+                isAuthenticated = true;
+                role = data.role;
+                currentView = 'USER';
+                localStorage.setItem('ltrix_view', 'USER');
+
+                closeVerifySignupModal();
+                showToast('Email verified! Account created successfully.', 'success');
+                showApp();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerText = 'Verify & Create Account';
+            }
+        }
+
+        async function resendSignupOtp() {
+            const email = document.getElementById('verify-signup-email').value.trim();
+            const btn = document.getElementById('btn-resend-signup-otp');
+            if (!email) return;
+
+            btn.disabled = true;
+            btn.innerText = 'Sending...';
+
+            try {
+                const data = await apiCall('/api/auth/resend-signup-otp', 'POST', { email });
+                showToast(data.message, 'success');
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerText = 'Resend Code';
             }
         }
 
