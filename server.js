@@ -228,6 +228,27 @@ function validateHttpsUrl(rawUrl, required) {
     return parsed.toString();
 }
 
+function validateTelegramUrl(rawUrl) {
+    const trimmed = String(rawUrl || '').trim();
+    if (!trimmed) {
+        throw new HttpError(400, 'Vendor Telegram link is required.');
+    }
+    let parsed;
+    try {
+        parsed = new URL(trimmed);
+    } catch (_) {
+        throw new HttpError(400, 'Invalid Telegram link format. Must start with https://t.me/');
+    }
+    const host = parsed.hostname.toLowerCase();
+    if (parsed.protocol !== 'https:' || !['t.me', 'www.t.me', 'telegram.me', 'www.telegram.me'].includes(host)) {
+        throw new HttpError(400, 'Vendor link must be a valid https://t.me/ Telegram URL.');
+    }
+    if (!parsed.pathname || parsed.pathname === '/') {
+        throw new HttpError(400, 'Telegram link must include a vendor username or chat path (e.g. https://t.me/vendorname).');
+    }
+    return parsed.toString();
+}
+
 function safeCompare(a, b) {
     const hashA = crypto.createHash('sha256').update(String(a || ''), 'utf8').digest();
     const hashB = crypto.createHash('sha256').update(String(b || ''), 'utf8').digest();
@@ -723,7 +744,7 @@ const transactionSchema = new mongoose.Schema({
     requestedAmount: { type: Number, default: 0 },
     adjustedAmount: { type: Number, default: 0 },
     decimalOffset: { type: Number, default: 0 },
-    paymentMethod: { type: String, enum: ['USDT_BEP20', 'NGN_BANK', 'MANUAL_ADMIN', 'WALLET'], default: 'WALLET' },
+    paymentMethod: { type: String, enum: ['USDT_BEP20', 'NGN_BANK', 'COUPON_CODE', 'MANUAL_ADMIN', 'WALLET'], default: 'WALLET' },
     paymentCurrency: { type: String, enum: ['USD', 'USDT', 'NGN'], default: 'USD' },
     usdtNetwork: { type: String, default: '' },
     expectedPlatformAddress: { type: String, default: '' },
@@ -732,6 +753,8 @@ const transactionSchema = new mongoose.Schema({
     withdrawalDayKey: { type: String },
     isUsdtDeposit: { type: Boolean, default: false, index: true },
     isNairaDeposit: { type: Boolean, default: false, index: true },
+    isCouponDeposit: { type: Boolean, default: false, index: true },
+    couponCode: { type: String, default: '' },
     nairaRequestedAmount: { type: Number, default: 0 },
     exchangeRateUsed: { type: Number, default: 0 },
 
@@ -846,6 +869,26 @@ const ticketSchema = new mongoose.Schema({
     createdAt: { type: Date, default: Date.now }
 });
 
+const couponSchema = new mongoose.Schema({
+    code: { type: String, required: true, unique: true, uppercase: true, trim: true, index: true },
+    amount: { type: Number, required: true, min: 0.01 },
+    status: { type: String, enum: ['ACTIVE', 'REDEEMED', 'REVOKED', 'EXPIRED'], default: 'ACTIVE', index: true },
+    expiresAt: { type: Date, default: null },
+    createdBy: { type: String, required: true },
+    redeemedBy: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null },
+    redeemedAt: { type: Date, default: null },
+    transactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction', default: null },
+    createdAt: { type: Date, default: Date.now }
+});
+
+const vendorSchema = new mongoose.Schema({
+    name: { type: String, required: true, trim: true, maxlength: 80 },
+    telegramLink: { type: String, required: true, trim: true },
+    isActive: { type: Boolean, default: true, index: true },
+    createdAt: { type: Date, default: Date.now },
+    updatedAt: { type: Date, default: Date.now }
+});
+
 const User = mongoose.model('User', userSchema);
 const PendingRegistration = mongoose.model('PendingRegistration', pendingRegistrationSchema);
 const PackagePlan = mongoose.model('PackagePlan', packagePlanSchema);
@@ -857,6 +900,8 @@ const ManualCreditAudit = mongoose.model('ManualCreditAudit', manualCreditAuditS
 const AdminAuditLog = mongoose.model('AdminAuditLog', adminAuditLogSchema);
 const Notification = mongoose.model('Notification', notificationSchema);
 const Ticket = mongoose.model('Ticket', ticketSchema);
+const Coupon = mongoose.model('Coupon', couponSchema);
+const Vendor = mongoose.model('Vendor', vendorSchema);
 
 async function logAdminAction(req, { action, targetUserId = null, details }, session = null) {
     try {
@@ -1665,6 +1710,9 @@ app.get('/api/dashboard', auth, async (req, res) => {
         const transactions = await Transaction.find({ userId: req.userId }).sort({ createdAt: -1 }).limit(100);
         const notifications = await Notification.find({ userId: req.userId }).sort({ createdAt: -1 }).limit(30);
         const tickets = await Ticket.find({ userId: req.userId }).sort({ createdAt: -1 });
+        const activeVendors = await Vendor.find({ isActive: true })
+            .sort({ createdAt: 1 })
+            .select('_id name telegramLink');
 
         const pendingUsdtDeposit = await Transaction.findOne({
             userId: req.userId,
@@ -1788,6 +1836,7 @@ app.get('/api/dashboard', auth, async (req, res) => {
                 totalActivePackagesCount,
                 totalVerifiedWithdrawalsVolume
             },
+            activeVendors,
             tickets
         });
     } catch (err) {
@@ -1795,7 +1844,7 @@ app.get('/api/dashboard', auth, async (req, res) => {
     }
 });
 // ==========================================================
-// 5. USDT BEP20 UNIQUE 3-DECIMAL DEPOSIT & NGN BANK DEPOSIT
+// 5. USDT BEP20 UNIQUE 3-DECIMAL DEPOSIT, NGN BANK & COUPON DEPOSIT
 // ==========================================================
 
 app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (req, res) => {
@@ -2173,6 +2222,121 @@ app.post('/api/wallet/naira-deposit-cancel', auth, financialActionLimiter, async
         res.json({ success: true, message: 'Naira deposit request cancelled.' });
     } catch (err) {
         return handleRouteError(res, err, 'NAIRA_DEPOSIT_CANCEL');
+    }
+});
+
+app.post('/api/wallet/redeem-coupon', auth, financialActionLimiter, async (req, res) => {
+    try {
+        const rawCode = String(req.body.code || '').trim().toUpperCase();
+        if (!rawCode || rawCode.length < 4 || rawCode.length > 64) {
+            return res.status(400).json({ error: 'Please enter a valid coupon code.' });
+        }
+
+        const existingCoupon = await Coupon.findOne({ code: rawCode });
+        if (!existingCoupon) {
+            return res.status(404).json({ error: 'Invalid coupon code. Please check and try again.' });
+        }
+
+        if (existingCoupon.status === 'REDEEMED' || existingCoupon.redeemedBy) {
+            return res.status(400).json({ error: 'This coupon code has already been redeemed.' });
+        }
+
+        if (existingCoupon.status === 'REVOKED') {
+            return res.status(400).json({ error: 'This coupon code is no longer valid.' });
+        }
+
+        const now = new Date();
+        if (existingCoupon.status === 'EXPIRED' || (existingCoupon.expiresAt && existingCoupon.expiresAt <= now)) {
+            if (existingCoupon.status === 'ACTIVE') {
+                await Coupon.updateOne({ _id: existingCoupon._id, status: 'ACTIVE' }, { $set: { status: 'EXPIRED' } });
+            }
+            return res.status(400).json({ error: 'This coupon code has expired.' });
+        }
+
+        const result = await runWithTransaction(async (session) => {
+            const claimedCoupon = await Coupon.findOneAndUpdate(
+                {
+                    _id: existingCoupon._id,
+                    status: 'ACTIVE',
+                    redeemedBy: null,
+                    $or: [{ expiresAt: null }, { expiresAt: { $gt: now } }]
+                },
+                {
+                    $set: {
+                        status: 'REDEEMED',
+                        redeemedBy: req.userId,
+                        redeemedAt: now
+                    }
+                },
+                withSession(session, { new: true })
+            );
+
+            if (!claimedCoupon) {
+                throw new HttpError(400, 'This coupon code has already been redeemed or has expired.');
+            }
+
+            const creditAmount = round2(claimedCoupon.amount);
+            const reference = `CDEP-${Date.now()}-${crypto.randomBytes(3).toString('hex').toUpperCase()}`;
+
+            const updatedUser = await User.findByIdAndUpdate(
+                req.userId,
+                buildBalanceIncPipeline(creditAmount),
+                withSession(session, { new: true })
+            );
+
+            if (!updatedUser) {
+                throw new HttpError(404, 'User account not found.');
+            }
+
+            const txRecord = await createDoc(
+                Transaction,
+                {
+                    userId: req.userId,
+                    type: 'DEPOSIT',
+                    amount: creditAmount,
+                    requestedAmount: creditAmount,
+                    adjustedAmount: creditAmount,
+                    decimalOffset: 0,
+                    fee: 0,
+                    netAmount: creditAmount,
+                    paymentMethod: 'COUPON_CODE',
+                    paymentCurrency: 'USD',
+                    isCouponDeposit: true,
+                    couponCode: claimedCoupon.code,
+                    reference,
+                    status: 'COMPLETED',
+                    description: `Coupon Code Deposit (${claimedCoupon.code}) — $${creditAmount.toFixed(2)} USD`
+                },
+                session
+            );
+
+            await Coupon.findByIdAndUpdate(
+                claimedCoupon._id,
+                { $set: { transactionId: txRecord._id } },
+                withSession(session)
+            );
+
+            await createDoc(
+                Notification,
+                {
+                    userId: req.userId,
+                    title: '🎟️ Coupon Code Redeemed!',
+                    message: `Coupon ${claimedCoupon.code} was redeemed and $${creditAmount.toFixed(2)} USD has been credited to your Recharge/Deposit Balance.`
+                },
+                session
+            );
+
+            return { creditAmount, txRecord, code: claimedCoupon.code };
+        });
+
+        res.json({
+            success: true,
+            message: `Coupon ${result.code} redeemed! $${result.creditAmount.toFixed(2)} USD credited to your balance.`,
+            amount: result.creditAmount,
+            transaction: result.txRecord
+        });
+    } catch (err) {
+        return handleRouteError(res, err, 'REDEEM_COUPON');
     }
 });
 
@@ -2719,6 +2883,13 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             .populate('userId', 'username email')
             .sort({ createdAt: -1 });
 
+        const coupons = await Coupon.find()
+            .populate('redeemedBy', 'username email')
+            .sort({ createdAt: -1 })
+            .limit(100);
+
+        const vendors = await Vendor.find().sort({ createdAt: -1 });
+
         res.json({
             settings,
             users,
@@ -2729,7 +2900,9 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             deposits,
             manualAuditLogs,
             adminAuditLogs,
-            tickets
+            tickets,
+            coupons,
+            vendors
         });
     } catch (err) {
         return handleRouteError(res, err, 'ADMIN_OVERVIEW');
@@ -3561,6 +3734,165 @@ app.post('/api/admin/tickets/:id/reply', adminAuth, async (req, res) => {
         res.json({ message: 'Ticket resolved and member notified', ticket });
     } catch (err) {
         return handleRouteError(res, err, 'ADMIN_TICKET_REPLY');
+    }
+});
+
+// --- ADMIN COUPON MANAGEMENT ---
+
+app.post('/api/admin/coupons', adminAuth, async (req, res) => {
+    try {
+        const amount = round2(Number(req.body.amount));
+        if (!Number.isFinite(amount) || amount < 0.01 || amount > 1000000) {
+            return res.status(400).json({ error: 'Enter a valid coupon amount between $0.01 and $1,000,000.' });
+        }
+
+        let expiresAt = null;
+        if (req.body.expiresAt) {
+            const parsedDate = new Date(req.body.expiresAt);
+            if (Number.isNaN(parsedDate.getTime()) || parsedDate <= new Date()) {
+                return res.status(400).json({ error: 'Expiration date must be a valid future date.' });
+            }
+            expiresAt = parsedDate;
+        }
+
+        let createdCoupon = null;
+        for (let attempt = 0; attempt < 5; attempt++) {
+            const generatedCode = `LTRIX-${crypto.randomBytes(4).toString('hex').toUpperCase()}`;
+            try {
+                createdCoupon = await Coupon.create({
+                    code: generatedCode,
+                    amount,
+                    status: 'ACTIVE',
+                    expiresAt,
+                    createdBy: req.adminUsername
+                });
+                break;
+            } catch (err) {
+                if (err && err.code === 11000) continue;
+                throw err;
+            }
+        }
+
+        if (!createdCoupon) {
+            return res.status(500).json({ error: 'Failed to generate a unique coupon code. Please try again.' });
+        }
+
+        await logAdminAction(req, {
+            action: 'COUPON_CREATE',
+            details: `Generated coupon ${createdCoupon.code} for $${amount.toFixed(2)} USD${expiresAt ? ` (Expires: ${expiresAt.toISOString()})` : ''}`
+        });
+
+        res.json({
+            message: `Coupon ${createdCoupon.code} ($${amount.toFixed(2)}) generated successfully!`,
+            coupon: createdCoupon
+        });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_COUPON_CREATE');
+    }
+});
+
+app.delete('/api/admin/coupons/:id', adminAuth, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid coupon ID.' });
+        }
+
+        const coupon = await Coupon.findById(req.params.id);
+        if (!coupon) return res.status(404).json({ error: 'Coupon not found.' });
+        if (coupon.status === 'REDEEMED') {
+            return res.status(400).json({ error: 'Redeemed coupons cannot be deleted or modified.' });
+        }
+
+        await Coupon.findByIdAndDelete(req.params.id);
+
+        await logAdminAction(req, {
+            action: 'COUPON_DELETE',
+            details: `Deleted unredeemed coupon ${coupon.code} ($${coupon.amount.toFixed(2)} USD)`
+        });
+
+        res.json({ message: `Coupon ${coupon.code} deleted.` });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_COUPON_DELETE');
+    }
+});
+
+// --- ADMIN VENDOR TELEGRAM MANAGEMENT ---
+
+app.post('/api/admin/vendors', adminAuth, async (req, res) => {
+    try {
+        const name = String(req.body.name || '').trim().slice(0, 80);
+        if (!name || name.length < 2) {
+            return res.status(400).json({ error: 'Vendor name must be at least 2 characters.' });
+        }
+
+        const telegramLink = validateTelegramUrl(req.body.telegramLink);
+        const isActive = req.body.isActive !== undefined ? Boolean(req.body.isActive) : true;
+
+        const vendor = await Vendor.create({ name, telegramLink, isActive });
+
+        await logAdminAction(req, {
+            action: 'VENDOR_CREATE',
+            details: `Added vendor "${vendor.name}" (${vendor.telegramLink}, Active=${vendor.isActive})`
+        });
+
+        res.json({ message: `Vendor "${vendor.name}" added successfully!`, vendor });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_VENDOR_CREATE');
+    }
+});
+
+app.patch('/api/admin/vendors/:id', adminAuth, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid vendor ID.' });
+        }
+
+        const update = { updatedAt: new Date() };
+        if (req.body.name !== undefined) {
+            const name = String(req.body.name).trim().slice(0, 80);
+            if (name.length < 2) {
+                return res.status(400).json({ error: 'Vendor name must be at least 2 characters.' });
+            }
+            update.name = name;
+        }
+        if (req.body.telegramLink !== undefined) {
+            update.telegramLink = validateTelegramUrl(req.body.telegramLink);
+        }
+        if (req.body.isActive !== undefined) {
+            update.isActive = Boolean(req.body.isActive);
+        }
+
+        const vendor = await Vendor.findByIdAndUpdate(req.params.id, { $set: update }, { new: true });
+        if (!vendor) return res.status(404).json({ error: 'Vendor not found.' });
+
+        await logAdminAction(req, {
+            action: 'VENDOR_UPDATE',
+            details: `Updated vendor "${vendor.name}" (${vendor.telegramLink}, Active=${vendor.isActive})`
+        });
+
+        res.json({ message: `Vendor "${vendor.name}" updated.`, vendor });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_VENDOR_UPDATE');
+    }
+});
+
+app.delete('/api/admin/vendors/:id', adminAuth, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid vendor ID.' });
+        }
+
+        const vendor = await Vendor.findByIdAndDelete(req.params.id);
+        if (!vendor) return res.status(404).json({ error: 'Vendor not found.' });
+
+        await logAdminAction(req, {
+            action: 'VENDOR_DELETE',
+            details: `Deleted vendor "${vendor.name}" (${vendor.telegramLink})`
+        });
+
+        res.json({ message: `Vendor "${vendor.name}" deleted.` });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_VENDOR_DELETE');
     }
 });
 

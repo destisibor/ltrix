@@ -232,7 +232,7 @@
         </header>
 
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <!-- Left Column: Settings & Hot Window -->
+            <!-- Left Column: Settings, Hot Window, Community, Coupons & Vendors -->
             <div class="space-y-6">
                 <!-- Payment Settings -->
                 <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 space-y-4">
@@ -366,6 +366,56 @@
                             Links</button>
                     </form>
                 </div>
+
+                <!-- Coupon Code Generator -->
+                <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 space-y-4">
+                    <h2 class="text-lg font-bold text-amber-400 border-b border-slate-800 pb-2">🎟️ Coupon Code
+                        Generator</h2>
+                    <form id="coupon-gen-form" onsubmit="generateCouponCode(event)" class="space-y-3 text-xs">
+                        <div class="grid grid-cols-2 gap-2">
+                            <div>
+                                <label class="block text-slate-400 mb-1">Amount (USD)</label>
+                                <input type="number" id="coupon-amount" step="0.01" min="0.01" required
+                                    placeholder="e.g. 25"
+                                    class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-amber-500" />
+                            </div>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Expiry (Optional)</label>
+                                <input type="date" id="coupon-expiry"
+                                    class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-amber-500" />
+                            </div>
+                        </div>
+                        <button type="submit" id="btn-gen-coupon"
+                            class="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold rounded transition-colors">
+                            Generate Unique Coupon
+                        </button>
+                    </form>
+                    <div id="admin-coupons-list" class="space-y-2 max-h-64 overflow-y-auto pr-1 text-xs"></div>
+                </div>
+
+                <!-- Vendor Telegram Management (Separate from Community Links) -->
+                <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 space-y-4">
+                    <h2 class="text-lg font-bold text-cyan-400 border-b border-slate-800 pb-2">🤝 Vendor Management
+                        (Telegram)</h2>
+                    <form id="vendor-add-form" onsubmit="addVendor(event)" class="space-y-3 text-xs">
+                        <div>
+                            <label class="block text-slate-400 mb-1">Vendor Name</label>
+                            <input type="text" id="vendor-name" maxlength="80" required
+                                placeholder="e.g. Official Vendor 1"
+                                class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-cyan-500" />
+                        </div>
+                        <div>
+                            <label class="block text-slate-400 mb-1">Telegram Chat Link</label>
+                            <input type="url" id="vendor-tg-link" required placeholder="https://t.me/vendorusername"
+                                class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-cyan-500" />
+                        </div>
+                        <button type="submit" id="btn-add-vendor"
+                            class="w-full py-2.5 bg-cyan-500 hover:bg-cyan-600 text-slate-950 font-extrabold rounded transition-colors">
+                            + Add Vendor
+                        </button>
+                    </form>
+                    <div id="admin-vendors-list" class="space-y-2 max-h-64 overflow-y-auto pr-1 text-xs"></div>
+                </div>
             </div>
 
             <!-- Right Column: Manual Credit & Management -->
@@ -498,7 +548,6 @@
             </div>
         </div>
     </div>
-
     <!-- ========================================== -->
     <!-- JS LOGIC & CUSTOM NOTIFICATIONS            -->
     <!-- ========================================== -->
@@ -512,6 +561,7 @@
         let isLoggingOut = false;
         let activeUserId = null;
         let adminPackagesMap = {};
+        let adminVendorsMap = {};
         let globalUsersList = [];
         let currentUserPage = 1;
         const USERS_PER_PAGE = 5;
@@ -732,6 +782,10 @@
                 document.getElementById('set-comm-tg-enabled').checked = data.settings.telegramEnabled;
                 document.getElementById('set-comm-tg-link').value = data.settings.telegramLink || '';
 
+                // Coupon Codes & Vendors
+                renderAdminCoupons(data.coupons || []);
+                renderAdminVendors(data.vendors || []);
+
                 // Unified Admin Audit Trail (with fallback to manualAuditLogs)
                 const auditContainer = document.getElementById('admin-audit-logs');
                 if (auditContainer) {
@@ -880,6 +934,199 @@
                 }
             }
         }
+
+        // === COUPON CODE GENERATOR LOGIC ===
+
+        function copyCouponText(code) {
+            navigator.clipboard.writeText(code);
+            showToast(`Copied coupon: ${code}`, 'success');
+        }
+
+        function renderAdminCoupons(coupons) {
+            const container = document.getElementById('admin-coupons-list');
+            if (!container) return;
+
+            container.innerHTML = coupons.map(c => {
+                const isExpired = c.status === 'EXPIRED' || (c.status === 'ACTIVE' && c.expiresAt && new Date(c.expiresAt) <= new Date());
+                const statusLabel = isExpired ? 'EXPIRED' : c.status;
+                const badgeClass = statusLabel === 'ACTIVE'
+                    ? 'text-emerald-400 bg-emerald-500/10 border-emerald-500/30'
+                    : statusLabel === 'REDEEMED'
+                        ? 'text-sky-400 bg-sky-500/10 border-sky-500/30'
+                        : 'text-rose-400 bg-rose-500/10 border-rose-500/30';
+
+                return `
+                    <div class="bg-slate-950 p-3 rounded border border-slate-800 space-y-1.5">
+                        <div class="flex justify-between items-center gap-2">
+                            <button type="button" data-code="${escapeHtml(c.code)}" onclick="copyCouponText(this.dataset.code)"
+                                class="font-mono font-bold text-amber-400 hover:underline text-left" title="Click to copy">
+                                ${escapeHtml(c.code)} 📋
+                            </button>
+                            <span class="px-2 py-0.5 rounded border text-[10px] font-bold ${badgeClass}">${escapeHtml(statusLabel)}</span>
+                        </div>
+                        <div class="flex justify-between items-center text-[11px]">
+                            <span class="text-white font-bold">$${Number(c.amount || 0).toFixed(2)} USD</span>
+                            <span class="text-slate-500 text-[10px]">${escapeHtml(new Date(c.createdAt).toLocaleDateString())}</span>
+                        </div>
+                        ${c.redeemedBy ? `<p class="text-[10px] text-sky-400">Redeemed by: ${escapeHtml(c.redeemedBy.username || c.redeemedBy.email || 'User')}</p>` : ''}
+                        ${c.expiresAt ? `<p class="text-[10px] text-slate-400">Expires: ${escapeHtml(new Date(c.expiresAt).toLocaleDateString())}</p>` : ''}
+                        ${c.status !== 'REDEEMED' ? `
+                            <div class="pt-1 flex justify-end">
+                                <button type="button" data-id="${escapeHtml(c._id)}" data-code="${escapeHtml(c.code)}" onclick="deleteCoupon(this.dataset.id, this.dataset.code)"
+                                    class="px-2 py-1 bg-rose-500/20 text-rose-400 border border-rose-500/30 hover:bg-rose-500/30 rounded text-[10px] font-bold">
+                                    Delete
+                                </button>
+                            </div>
+                        ` : ''}
+                    </div>
+                `;
+            }).join('') || '<p class="text-slate-500 text-center py-2">No coupons generated yet.</p>';
+        }
+
+        async function generateCouponCode(e) {
+            e.preventDefault();
+            const amount = parseFloat(document.getElementById('coupon-amount').value);
+            const expiryVal = document.getElementById('coupon-expiry').value;
+            if (!amount || amount <= 0) return showToast('Enter a valid positive amount.', 'error');
+
+            const btn = document.getElementById('btn-gen-coupon');
+            btn.disabled = true;
+            btn.innerText = 'Generating...';
+
+            try {
+                const payload = { amount };
+                if (expiryVal) payload.expiresAt = new Date(`${expiryVal}T23:59:59Z`).toISOString();
+
+                const data = await apiCall('/api/admin/coupons', 'POST', payload);
+                showToast(data.message, 'success');
+                document.getElementById('coupon-amount').value = '';
+                document.getElementById('coupon-expiry').value = '';
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerText = 'Generate Unique Coupon';
+            }
+        }
+
+        async function deleteCoupon(id, code) {
+            const proceed = await customConfirm('Delete Coupon', `Delete unredeemed coupon <strong>${escapeHtml(code)}</strong>?`);
+            if (!proceed) return;
+            try {
+                const data = await apiCall(`/api/admin/coupons/${id}`, 'DELETE');
+                showToast(data.message, 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        }
+
+        // === VENDOR TELEGRAM MANAGEMENT LOGIC ===
+
+        function renderAdminVendors(vendors) {
+            const container = document.getElementById('admin-vendors-list');
+            if (!container) return;
+
+            adminVendorsMap = {};
+            vendors.forEach(v => { adminVendorsMap[v._id] = v; });
+
+            container.innerHTML = vendors.map(v => `
+                <div class="bg-slate-950 p-3 rounded border border-slate-800 space-y-2">
+                    <div class="flex justify-between items-start gap-2">
+                        <div class="min-w-0">
+                            <p class="font-bold text-white truncate">${escapeHtml(v.name)}</p>
+                            <p class="text-[10px] text-cyan-400 truncate">${escapeHtml(v.telegramLink)}</p>
+                        </div>
+                        <span class="px-2 py-0.5 rounded text-[10px] font-bold shrink-0 ${v.isActive ? 'bg-emerald-500/10 text-emerald-400 border border-emerald-500/30' : 'bg-slate-800 text-slate-400 border border-slate-700'}">
+                            ${v.isActive ? 'ACTIVE' : 'INACTIVE'}
+                        </span>
+                    </div>
+                    <div class="flex flex-wrap gap-1.5 pt-1">
+                        <button type="button" data-id="${escapeHtml(v._id)}" onclick="editVendor(this.dataset.id)"
+                            class="px-2 py-1 bg-slate-800 hover:bg-slate-700 text-slate-200 border border-slate-700 rounded text-[10px] font-bold">
+                            Edit
+                        </button>
+                        <button type="button" data-id="${escapeHtml(v._id)}" onclick="toggleVendorStatus(this.dataset.id, ${!v.isActive})"
+                            class="px-2 py-1 rounded text-[10px] font-bold ${v.isActive ? 'bg-amber-500/20 text-amber-300 border border-amber-500/30' : 'bg-emerald-500/20 text-emerald-300 border border-emerald-500/30'}">
+                            ${v.isActive ? 'Deactivate' : 'Activate'}
+                        </button>
+                        <button type="button" data-id="${escapeHtml(v._id)}" data-name="${escapeHtml(v.name)}" onclick="deleteVendor(this.dataset.id, this.dataset.name)"
+                            class="px-2 py-1 bg-rose-500/20 text-rose-400 border border-rose-500/30 hover:bg-rose-500/30 rounded text-[10px] font-bold">
+                            Delete
+                        </button>
+                    </div>
+                </div>
+            `).join('') || '<p class="text-slate-500 text-center py-2">No vendors configured yet.</p>';
+        }
+
+        async function addVendor(e) {
+            e.preventDefault();
+            const name = document.getElementById('vendor-name').value.trim();
+            const telegramLink = document.getElementById('vendor-tg-link').value.trim();
+
+            const btn = document.getElementById('btn-add-vendor');
+            btn.disabled = true;
+            btn.innerText = 'Adding...';
+
+            try {
+                const data = await apiCall('/api/admin/vendors', 'POST', { name, telegramLink, isActive: true });
+                showToast(data.message, 'success');
+                document.getElementById('vendor-name').value = '';
+                document.getElementById('vendor-tg-link').value = '';
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerText = '+ Add Vendor';
+            }
+        }
+
+        async function editVendor(id) {
+            const vendor = adminVendorsMap[id];
+            if (!vendor) return;
+
+            const newName = await customPrompt('Edit Vendor Name', `Current name: ${vendor.name}`);
+            if (newName === null) return;
+            const newLink = await customPrompt('Edit Telegram Link', `Current link: ${vendor.telegramLink}`);
+            if (newLink === null) return;
+
+            try {
+                const data = await apiCall(`/api/admin/vendors/${id}`, 'PATCH', {
+                    name: newName.trim() || vendor.name,
+                    telegramLink: newLink.trim() || vendor.telegramLink
+                });
+                showToast(data.message, 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        }
+
+        async function toggleVendorStatus(id, isActive) {
+            try {
+                const data = await apiCall(`/api/admin/vendors/${id}`, 'PATCH', { isActive });
+                showToast(data.message, 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        }
+
+        async function deleteVendor(id, name) {
+            const proceed = await customConfirm('Delete Vendor', `Remove vendor <strong>${escapeHtml(name)}</strong>?`);
+            if (!proceed) return;
+            try {
+                const data = await apiCall(`/api/admin/vendors/${id}`, 'DELETE');
+                showToast(data.message, 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        }
+
+        // === USER LIST & PAGINATION ===
 
         function renderUsersList() {
             const currentAdminRole = adminRole;
