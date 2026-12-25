@@ -1021,6 +1021,11 @@
                         </span>
                     </div>
 
+                    <div id="weekly-rewards-paused-banner"
+                        class="hidden p-2.5 rounded-lg bg-amber-950/50 border border-amber-500/40 text-amber-300 text-[11px] font-semibold">
+                        Weekly promotional rewards are currently paused by admin.
+                    </div>
+
                     <div
                         class="bg-slate-950 p-3 rounded-lg border border-slate-800 flex justify-between items-center text-xs">
                         <span class="text-slate-400">Promo Budget:</span>
@@ -1030,8 +1035,8 @@
                     <div class="p-3 bg-slate-800/80 rounded-lg border border-slate-700 space-y-2">
                         <div class="flex justify-between items-center flex-wrap gap-1">
                             <div>
-                                <p class="text-xs font-bold text-white">Builder ($15)</p>
-                                <p class="text-[10px] text-slate-400">Invite 5 this week.</p>
+                                <p id="builder-tier-title" class="text-xs font-bold text-white">Builder ($15)</p>
+                                <p id="builder-tier-desc" class="text-[10px] text-slate-400">Invite 5 this week.</p>
                             </div>
                             <span id="builder-progress-text" class="text-xs font-bold text-amber-400">0 / 5</span>
                         </div>
@@ -1048,8 +1053,8 @@
                     <div class="p-3 bg-slate-800/80 rounded-lg border border-slate-700 space-y-2">
                         <div class="flex justify-between items-center flex-wrap gap-1">
                             <div>
-                                <p class="text-xs font-bold text-white">Leader ($40)</p>
-                                <p class="text-[10px] text-slate-400">Invite 10 this week.</p>
+                                <p id="leader-tier-title" class="text-xs font-bold text-white">Leader ($40)</p>
+                                <p id="leader-tier-desc" class="text-[10px] text-slate-400">Invite 10 this week.</p>
                             </div>
                             <span id="leader-progress-text" class="text-xs font-bold text-amber-400">0 / 10</span>
                         </div>
@@ -1125,9 +1130,9 @@
             <div
                 class="bg-slate-900 p-4 sm:p-6 rounded-xl border border-slate-800 flex flex-col justify-between space-y-4">
                 <div>
-                    <h2 class="text-lg font-bold mb-1 text-white">🎁 Referrals (6%)</h2>
-                    <p class="text-[10px] sm:text-xs text-slate-400 mb-3">Earn 6% immediately when a referral activates
-                        a package.</p>
+                    <h2 id="ref-section-title" class="text-lg font-bold mb-1 text-white">🎁 Referrals (6%)</h2>
+                    <p id="ref-section-subtitle" class="text-[10px] sm:text-xs text-slate-400 mb-3">Earn 6% immediately
+                        when a referral activates a package.</p>
 
                     <div class="bg-slate-950 p-3 rounded-lg border border-slate-800 mb-4">
                         <p class="text-[10px] text-slate-400 mb-1">Your Link:</p>
@@ -1268,7 +1273,7 @@
         </header>
 
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
-            <!-- Left Column: Settings, Hot Window, Community, Coupons & Vendors -->
+            <!-- Left Column: Settings, Hot Window, Referrals & Rewards, Community, Coupons & Vendors -->
             <div class="space-y-4 sm:space-y-6">
                 <!-- Payment Settings -->
                 <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
@@ -1361,6 +1366,96 @@
                             Edit Budget
                         </button>
                     </div>
+                </div>
+
+                <!-- Referrals & Weekly Rewards Settings -->
+                <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
+                    <h2 class="text-base sm:text-lg font-bold text-yellow-400 border-b border-slate-800 pb-2">🎁
+                        Referrals & Weekly Rewards</h2>
+                    <form id="referral-rewards-settings-form" onsubmit="saveReferralRewardsSettings(event)"
+                        class="space-y-3 text-[10px] sm:text-xs">
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2.5">
+                            <div class="flex items-center justify-between">
+                                <span class="text-emerald-400 font-bold">Referral Commission</span>
+                                <label class="relative inline-flex items-center cursor-pointer">
+                                    <input type="checkbox" id="set-ref-enabled" class="sr-only peer">
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500">
+                                    </div>
+                                </label>
+                            </div>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Commission Percentage (%)</label>
+                                <input type="number" id="set-ref-percent" step="0.1" min="0" max="100" required
+                                    class="w-full p-2.5 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                            </div>
+                        </div>
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2.5">
+                            <div class="flex items-center justify-between">
+                                <span class="text-yellow-400 font-bold">Weekly Rewards Program</span>
+                                <label class="relative inline-flex items-center cursor-pointer">
+                                    <input type="checkbox" id="set-weekly-enabled" class="sr-only peer">
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-yellow-500">
+                                    </div>
+                                </label>
+                            </div>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Promo Budget (USD)</label>
+                                <input type="number" id="set-weekly-budget" step="0.01" min="0" required
+                                    class="w-full p-2.5 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-yellow-500" />
+                            </div>
+                        </div>
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2">
+                            <p class="text-emerald-400 font-bold">Tier 1 (Builder)</p>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Tier Name</label>
+                                <input type="text" id="set-builder-name" maxlength="40" required
+                                    class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                            </div>
+                            <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Reward ($)</label>
+                                    <input type="number" id="set-builder-amount" step="0.01" min="0.01" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                                </div>
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Weekly Refs</label>
+                                    <input type="number" id="set-builder-refs" step="1" min="1" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2">
+                            <p class="text-sky-400 font-bold">Tier 2 (Leader)</p>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Tier Name</label>
+                                <input type="text" id="set-leader-name" maxlength="40" required
+                                    class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-sky-500" />
+                            </div>
+                            <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Reward ($)</label>
+                                    <input type="number" id="set-leader-amount" step="0.01" min="0.01" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-sky-500" />
+                                </div>
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Weekly Refs</label>
+                                    <input type="number" id="set-leader-refs" step="1" min="1" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-sky-500" />
+                                </div>
+                            </div>
+                        </div>
+
+                        <button type="submit"
+                            class="w-full py-2.5 bg-yellow-500 hover:bg-yellow-600 text-slate-950 font-extrabold rounded text-xs transition-colors">
+                            Save Referral & Reward Settings
+                        </button>
+                    </form>
                 </div>
 
                 <!-- Community Settings -->
@@ -2275,13 +2370,26 @@
                 document.getElementById('trans-members').innerText = data.transparency.totalMembersCount;
                 document.getElementById('trans-active-pkgs').innerText = data.transparency.totalActivePackagesCount;
                 document.getElementById('trans-withdrawals').innerText = `$${data.transparency.totalVerifiedWithdrawalsVolume.toFixed(2)}`;
-                document.getElementById('promo-budget-display').innerText = `$${data.weeklyRewards.verifiedPromotionalBudget.toFixed(2)}`;
+                document.getElementById('promo-budget-display').innerText = `$${Number(data.weeklyRewards.verifiedPromotionalBudget || 0).toFixed(2)}`;
                 document.getElementById('weekly-cycle-badge').innerText = data.weeklyRewards.weekKey;
+
+                const refEnabled = data.referralSettings?.enabled !== false;
+                const refPct = Number(data.referralSettings?.commissionPercent ?? 6);
+                const refTitleEl = document.getElementById('ref-section-title');
+                const refSubEl = document.getElementById('ref-section-subtitle');
+                if (refTitleEl) {
+                    refTitleEl.innerText = refEnabled ? `🎁 Referrals (${refPct}%)` : '🎁 Referrals (Paused)';
+                }
+                if (refSubEl) {
+                    refSubEl.innerText = refEnabled
+                        ? `Earn ${refPct}% immediately when a referral activates a package.`
+                        : 'Referral commissions are currently paused by admin.';
+                }
 
                 document.getElementById('ref-count-total').innerText = data.referrals.length;
                 const eligibleRefs = data.referrals.filter(r => r.isEligible).length;
                 document.getElementById('ref-count-eligible').innerText = eligibleRefs;
-                const totalRefEarnings = data.referrals.reduce((s, r) => s + r.commissionGenerated, 0);
+                const totalRefEarnings = data.referrals.reduce((s, r) => s + Number(r.commissionGenerated || 0), 0);
                 document.getElementById('ref-total-commission').innerText = `$${totalRefEarnings.toFixed(2)}`;
 
                 const refList = document.getElementById('referrals-list');
@@ -2298,28 +2406,44 @@
                     </div>
                 `).join('') || '<p class="text-slate-500 text-center">No referrals yet.</p>';
 
-                const builderCount = data.weeklyRewards.weeklyEligibleReferralsCount;
-                document.getElementById('builder-progress-text').innerText = `${Math.min(builderCount, 5)} / 5`;
-                document.getElementById('builder-progress-bar').style.width = `${Math.min((builderCount / 5) * 100, 100)}%`;
+                const weeklyEnabled = data.weeklyRewards.enabled !== false;
+                const pausedBanner = document.getElementById('weekly-rewards-paused-banner');
+                if (pausedBanner) pausedBanner.classList.toggle('hidden', weeklyEnabled);
+
+                const bCfg = data.weeklyRewards.builder || { name: 'Builder', rewardAmount: 15, requiredReferrals: 5 };
+                const lCfg = data.weeklyRewards.leader || { name: 'Leader', rewardAmount: 40, requiredReferrals: 10 };
+                const weeklyCount = data.weeklyRewards.weeklyEligibleReferralsCount;
+
+                document.getElementById('builder-tier-title').innerText = `${bCfg.name} ($${Number(bCfg.rewardAmount)})`;
+                document.getElementById('builder-tier-desc').innerText = `Invite ${bCfg.requiredReferrals} this week.`;
+                document.getElementById('builder-progress-text').innerText = `${Math.min(weeklyCount, bCfg.requiredReferrals)} / ${bCfg.requiredReferrals}`;
+                document.getElementById('builder-progress-bar').style.width = `${Math.min((weeklyCount / bCfg.requiredReferrals) * 100, 100)}%`;
+
                 const btnBuilder = document.getElementById('btn-claim-builder');
-                if (data.weeklyRewards.builderClaimed) {
+                if (!weeklyEnabled) {
+                    btnBuilder.disabled = true; btnBuilder.innerText = 'Currently Paused'; btnBuilder.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
+                } else if (data.weeklyRewards.builderClaimed) {
                     btnBuilder.disabled = true; btnBuilder.innerText = 'Claimed'; btnBuilder.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
-                } else if (builderCount >= 5) {
-                    btnBuilder.disabled = false; btnBuilder.innerText = 'Claim $15 Bonus'; btnBuilder.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-emerald-50 text-slate-950 hover:bg-emerald-600 transition-colors';
+                } else if (weeklyCount >= bCfg.requiredReferrals) {
+                    btnBuilder.disabled = false; btnBuilder.innerText = `Claim $${Number(bCfg.rewardAmount)} Bonus`; btnBuilder.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-emerald-500 text-slate-950 hover:bg-emerald-600 transition-colors';
                 } else {
-                    btnBuilder.disabled = true; btnBuilder.innerText = 'Need 5 Referrals'; btnBuilder.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
+                    btnBuilder.disabled = true; btnBuilder.innerText = `Need ${bCfg.requiredReferrals} Referrals`; btnBuilder.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
                 }
 
-                const leaderCount = data.weeklyRewards.weeklyEligibleReferralsCount;
-                document.getElementById('leader-progress-text').innerText = `${Math.min(leaderCount, 10)} / 10`;
-                document.getElementById('leader-progress-bar').style.width = `${Math.min((leaderCount / 10) * 100, 100)}%`;
+                document.getElementById('leader-tier-title').innerText = `${lCfg.name} ($${Number(lCfg.rewardAmount)})`;
+                document.getElementById('leader-tier-desc').innerText = `Invite ${lCfg.requiredReferrals} this week.`;
+                document.getElementById('leader-progress-text').innerText = `${Math.min(weeklyCount, lCfg.requiredReferrals)} / ${lCfg.requiredReferrals}`;
+                document.getElementById('leader-progress-bar').style.width = `${Math.min((weeklyCount / lCfg.requiredReferrals) * 100, 100)}%`;
+
                 const btnLeader = document.getElementById('btn-claim-leader');
-                if (data.weeklyRewards.leaderClaimed) {
+                if (!weeklyEnabled) {
+                    btnLeader.disabled = true; btnLeader.innerText = 'Currently Paused'; btnLeader.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
+                } else if (data.weeklyRewards.leaderClaimed) {
                     btnLeader.disabled = true; btnLeader.innerText = 'Claimed'; btnLeader.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
-                } else if (leaderCount >= 10) {
-                    btnLeader.disabled = false; btnLeader.innerText = 'Claim $40 Bonus'; btnLeader.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-sky-50 text-slate-950 hover:bg-sky-600 transition-colors';
+                } else if (weeklyCount >= lCfg.requiredReferrals) {
+                    btnLeader.disabled = false; btnLeader.innerText = `Claim $${Number(lCfg.rewardAmount)} Bonus`; btnLeader.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-sky-500 text-slate-950 hover:bg-sky-600 transition-colors';
                 } else {
-                    btnLeader.disabled = true; btnLeader.innerText = 'Need 10 Referrals'; btnLeader.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
+                    btnLeader.disabled = true; btnLeader.innerText = `Need ${lCfg.requiredReferrals} Referrals`; btnLeader.className = 'w-full py-2 rounded text-[10px] sm:text-xs font-bold bg-slate-700 text-slate-400 cursor-not-allowed';
                 }
 
                 const unreadCount = data.notifications.filter(n => !n.isRead).length;
@@ -3125,7 +3249,7 @@
                 document.getElementById('set-ngn-instructions').value = data.settings.nairaBankInstructions || '';
 
                 document.getElementById('hot-force-toggle').checked = data.hotWindow.forceHotWindowOpen;
-                document.getElementById('admin-promo-budget').innerText = `$${data.settings.verifiedPromotionalBudget.toFixed(2)}`;
+                document.getElementById('admin-promo-budget').innerText = `$${Number(data.settings.verifiedPromotionalBudget ?? 0).toFixed(2)}`;
 
                 renderAdminBankAccounts(data.settings.nairaBankAccounts || []);
 
@@ -3137,6 +3261,21 @@
                     document.getElementById('set-comm-wa-link').value = data.settings.whatsappLink || '';
                     document.getElementById('set-comm-tg-enabled').checked = data.settings.telegramEnabled;
                     document.getElementById('set-comm-tg-link').value = data.settings.telegramLink || '';
+                }
+
+                // Populate Referrals & Weekly Rewards Settings
+                const refToggle = document.getElementById('set-ref-enabled');
+                if (refToggle) {
+                    refToggle.checked = data.settings.referralsEnabled !== false;
+                    document.getElementById('set-ref-percent').value = Number(data.settings.referralCommissionPercent ?? 6);
+                    document.getElementById('set-weekly-enabled').checked = data.settings.weeklyRewardsEnabled !== false;
+                    document.getElementById('set-weekly-budget').value = Number(data.settings.verifiedPromotionalBudget ?? 5000);
+                    document.getElementById('set-builder-name').value = data.settings.builderTierName || 'Builder';
+                    document.getElementById('set-builder-amount').value = Number(data.settings.builderRewardAmount ?? 15);
+                    document.getElementById('set-builder-refs').value = Number(data.settings.builderRequiredReferrals ?? 5);
+                    document.getElementById('set-leader-name').value = data.settings.leaderTierName || 'Leader';
+                    document.getElementById('set-leader-amount').value = Number(data.settings.leaderRewardAmount ?? 40);
+                    document.getElementById('set-leader-refs').value = Number(data.settings.leaderRequiredReferrals ?? 10);
                 }
 
                 // Render Coupons & Vendors
@@ -3416,6 +3555,38 @@
             try {
                 const data = await apiCall('/api/admin/community-settings', 'PUT', payload);
                 showToast(data.message, 'success');
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            }
+        }
+
+        async function saveReferralRewardsSettings(e) {
+            e.preventDefault();
+            const payload = {
+                referralsEnabled: document.getElementById('set-ref-enabled').checked,
+                referralCommissionPercent: parseFloat(document.getElementById('set-ref-percent').value),
+                weeklyRewardsEnabled: document.getElementById('set-weekly-enabled').checked,
+                verifiedPromotionalBudget: parseFloat(document.getElementById('set-weekly-budget').value),
+                builderTierName: document.getElementById('set-builder-name').value.trim(),
+                builderRewardAmount: parseFloat(document.getElementById('set-builder-amount').value),
+                builderRequiredReferrals: parseInt(document.getElementById('set-builder-refs').value, 10),
+                leaderTierName: document.getElementById('set-leader-name').value.trim(),
+                leaderRewardAmount: parseFloat(document.getElementById('set-leader-amount').value),
+                leaderRequiredReferrals: parseInt(document.getElementById('set-leader-refs').value, 10)
+            };
+
+            const btn = e.target.querySelector('button[type="submit"]');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = 'Saving...';
+            btn.disabled = true;
+
+            try {
+                const data = await apiCall('/api/admin/referral-rewards-settings', 'PUT', payload);
+                showToast(data.message, 'success');
+                loadAdminData();
             } catch (err) {
                 showToast(err.message, 'error');
             } finally {

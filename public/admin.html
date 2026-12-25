@@ -232,7 +232,7 @@
         </header>
 
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-6">
-            <!-- Left Column: Settings, Hot Window, Community, Coupons & Vendors -->
+            <!-- Left Column: Settings, Hot Window, Referrals & Rewards, Community, Coupons & Vendors -->
             <div class="space-y-6">
                 <!-- Payment Settings -->
                 <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 space-y-4">
@@ -324,6 +324,96 @@
                             Edit Budget
                         </button>
                     </div>
+                </div>
+
+                <!-- Referrals & Weekly Rewards Settings -->
+                <div class="bg-slate-900 p-5 rounded-xl border border-slate-800 space-y-4">
+                    <h2 class="text-lg font-bold text-yellow-400 border-b border-slate-800 pb-2">🎁 Referrals & Weekly
+                        Rewards</h2>
+                    <form id="referral-rewards-settings-form" onsubmit="saveReferralRewardsSettings(event)"
+                        class="space-y-3 text-xs">
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2.5">
+                            <div class="flex items-center justify-between">
+                                <span class="text-emerald-400 font-bold">Referral Commission</span>
+                                <label class="relative inline-flex items-center cursor-pointer">
+                                    <input type="checkbox" id="set-ref-enabled" class="sr-only peer">
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500">
+                                    </div>
+                                </label>
+                            </div>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Commission Percentage (%)</label>
+                                <input type="number" id="set-ref-percent" step="0.1" min="0" max="100" required
+                                    class="w-full p-2.5 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                            </div>
+                        </div>
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2.5">
+                            <div class="flex items-center justify-between">
+                                <span class="text-yellow-400 font-bold">Weekly Rewards Program</span>
+                                <label class="relative inline-flex items-center cursor-pointer">
+                                    <input type="checkbox" id="set-weekly-enabled" class="sr-only peer">
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-yellow-500">
+                                    </div>
+                                </label>
+                            </div>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Promo Budget (USD)</label>
+                                <input type="number" id="set-weekly-budget" step="0.01" min="0" required
+                                    class="w-full p-2.5 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-yellow-500" />
+                            </div>
+                        </div>
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2">
+                            <p class="text-emerald-400 font-bold">Tier 1 (Builder)</p>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Tier Name</label>
+                                <input type="text" id="set-builder-name" maxlength="40" required
+                                    class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                            </div>
+                            <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Reward ($)</label>
+                                    <input type="number" id="set-builder-amount" step="0.01" min="0.01" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                                </div>
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Weekly Refs</label>
+                                    <input type="number" id="set-builder-refs" step="1" min="1" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-emerald-500" />
+                                </div>
+                            </div>
+                        </div>
+
+                        <div class="p-3 bg-slate-950 rounded border border-slate-800 space-y-2">
+                            <p class="text-sky-400 font-bold">Tier 2 (Leader)</p>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Tier Name</label>
+                                <input type="text" id="set-leader-name" maxlength="40" required
+                                    class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-sky-500" />
+                            </div>
+                            <div class="grid grid-cols-2 gap-2">
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Reward ($)</label>
+                                    <input type="number" id="set-leader-amount" step="0.01" min="0.01" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-sky-500" />
+                                </div>
+                                <div>
+                                    <label class="block text-slate-400 mb-1">Weekly Refs</label>
+                                    <input type="number" id="set-leader-refs" step="1" min="1" required
+                                        class="w-full p-2 rounded bg-slate-900 border border-slate-700 text-white focus:outline-none focus:border-sky-500" />
+                                </div>
+                            </div>
+                        </div>
+
+                        <button type="submit"
+                            class="w-full py-2.5 bg-yellow-500 hover:bg-yellow-600 text-slate-950 font-extrabold rounded transition-colors">
+                            Save Referral & Reward Settings
+                        </button>
+                    </form>
                 </div>
 
                 <!-- Community Settings -->
@@ -781,6 +871,21 @@
                 document.getElementById('set-comm-wa-link').value = data.settings.whatsappLink || '';
                 document.getElementById('set-comm-tg-enabled').checked = data.settings.telegramEnabled;
                 document.getElementById('set-comm-tg-link').value = data.settings.telegramLink || '';
+
+                // Populate Referrals & Weekly Rewards Settings
+                const refToggle = document.getElementById('set-ref-enabled');
+                if (refToggle) {
+                    refToggle.checked = data.settings.referralsEnabled !== false;
+                    document.getElementById('set-ref-percent').value = Number(data.settings.referralCommissionPercent ?? 6);
+                    document.getElementById('set-weekly-enabled').checked = data.settings.weeklyRewardsEnabled !== false;
+                    document.getElementById('set-weekly-budget').value = Number(data.settings.verifiedPromotionalBudget ?? 5000);
+                    document.getElementById('set-builder-name').value = data.settings.builderTierName || 'Builder';
+                    document.getElementById('set-builder-amount').value = Number(data.settings.builderRewardAmount ?? 15);
+                    document.getElementById('set-builder-refs').value = Number(data.settings.builderRequiredReferrals ?? 5);
+                    document.getElementById('set-leader-name').value = data.settings.leaderTierName || 'Leader';
+                    document.getElementById('set-leader-amount').value = Number(data.settings.leaderRewardAmount ?? 40);
+                    document.getElementById('set-leader-refs').value = Number(data.settings.leaderRequiredReferrals ?? 10);
+                }
 
                 // Coupon Codes & Vendors
                 renderAdminCoupons(data.coupons || []);
@@ -1308,6 +1413,38 @@
 
             try {
                 const data = await apiCall('/api/admin/community-settings', 'PUT', payload);
+                showToast(data.message, 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.innerHTML = originalText;
+                btn.disabled = false;
+            }
+        }
+
+        async function saveReferralRewardsSettings(e) {
+            e.preventDefault();
+            const payload = {
+                referralsEnabled: document.getElementById('set-ref-enabled').checked,
+                referralCommissionPercent: parseFloat(document.getElementById('set-ref-percent').value),
+                weeklyRewardsEnabled: document.getElementById('set-weekly-enabled').checked,
+                verifiedPromotionalBudget: parseFloat(document.getElementById('set-weekly-budget').value),
+                builderTierName: document.getElementById('set-builder-name').value.trim(),
+                builderRewardAmount: parseFloat(document.getElementById('set-builder-amount').value),
+                builderRequiredReferrals: parseInt(document.getElementById('set-builder-refs').value, 10),
+                leaderTierName: document.getElementById('set-leader-name').value.trim(),
+                leaderRewardAmount: parseFloat(document.getElementById('set-leader-amount').value),
+                leaderRequiredReferrals: parseInt(document.getElementById('set-leader-refs').value, 10)
+            };
+
+            const btn = e.target.querySelector('button[type="submit"]');
+            const originalText = btn.innerHTML;
+            btn.innerHTML = 'Saving...';
+            btn.disabled = true;
+
+            try {
+                const data = await apiCall('/api/admin/referral-rewards-settings', 'PUT', payload);
                 showToast(data.message, 'success');
                 loadAdminData();
             } catch (err) {

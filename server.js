@@ -677,6 +677,17 @@ const systemSettingSchema = new mongoose.Schema({
     verifiedPromotionalBudget: { type: Number, default: 5000 },
     businessRegistrationNo: { type: String, default: 'LTRIX-GLOBAL-RC-20268841' },
 
+    referralsEnabled: { type: Boolean, default: true },
+    referralCommissionPercent: { type: Number, default: 6 },
+
+    weeklyRewardsEnabled: { type: Boolean, default: true },
+    builderTierName: { type: String, default: 'Builder' },
+    builderRewardAmount: { type: Number, default: 15 },
+    builderRequiredReferrals: { type: Number, default: 5 },
+    leaderTierName: { type: String, default: 'Leader' },
+    leaderRewardAmount: { type: Number, default: 40 },
+    leaderRequiredReferrals: { type: Number, default: 10 },
+
     communityPopupEnabled: { type: Boolean, default: true },
     whatsappEnabled: { type: Boolean, default: true },
     whatsappLink: { type: String, default: 'https://chat.whatsapp.com/example' },
@@ -991,6 +1002,15 @@ async function ensureSystemSettings() {
             forceHotWindowOpen: false,
             verifiedPromotionalBudget: 5000,
             businessRegistrationNo: 'LTRIX-GLOBAL-RC-20268841',
+            referralsEnabled: true,
+            referralCommissionPercent: 6,
+            weeklyRewardsEnabled: true,
+            builderTierName: 'Builder',
+            builderRewardAmount: 15,
+            builderRequiredReferrals: 5,
+            leaderTierName: 'Leader',
+            leaderRewardAmount: 40,
+            leaderRequiredReferrals: 10,
             communityPopupEnabled: true,
             whatsappEnabled: true,
             whatsappLink: 'https://chat.whatsapp.com/example',
@@ -1041,6 +1061,16 @@ async function ensureSystemSettings() {
             settings.nairaBankAccountName = primaryBank.accountName;
             modified = true;
         }
+
+        if (settings.referralsEnabled === undefined) { settings.referralsEnabled = true; modified = true; }
+        if (settings.referralCommissionPercent === undefined) { settings.referralCommissionPercent = 6; modified = true; }
+        if (settings.weeklyRewardsEnabled === undefined) { settings.weeklyRewardsEnabled = true; modified = true; }
+        if (!settings.builderTierName) { settings.builderTierName = 'Builder'; modified = true; }
+        if (settings.builderRewardAmount === undefined) { settings.builderRewardAmount = 15; modified = true; }
+        if (settings.builderRequiredReferrals === undefined) { settings.builderRequiredReferrals = 5; modified = true; }
+        if (!settings.leaderTierName) { settings.leaderTierName = 'Leader'; modified = true; }
+        if (settings.leaderRewardAmount === undefined) { settings.leaderRewardAmount = 40; modified = true; }
+        if (settings.leaderRequiredReferrals === undefined) { settings.leaderRequiredReferrals = 10; modified = true; }
 
         if (settings.communityPopupEnabled === undefined) { settings.communityPopupEnabled = true; modified = true; }
         if (settings.whatsappEnabled === undefined) { settings.whatsappEnabled = true; modified = true; }
@@ -1414,10 +1444,15 @@ app.post('/api/auth/verify-signup', signupVerifyLimiter, async (req, res) => {
         });
 
         if (referrer) {
+            const settings = await ensureSystemSettings();
+            const refPct = Number(settings.referralCommissionPercent ?? 6);
+            const refNote = settings.referralsEnabled !== false && refPct > 0
+                ? ` You will earn ${refPct}% when they activate a package.`
+                : '';
             await Notification.create({
                 userId: referrer._id,
                 title: 'New Member Joined via Your Referral!',
-                message: `${user.username} registered using your referral code (${referrer.referralCode}). You will earn 6% when they activate a package.`
+                message: `${user.username} registered using your referral code (${referrer.referralCode}).${refNote}`
             });
         }
 
@@ -1740,7 +1775,16 @@ app.get('/api/dashboard', auth, async (req, res) => {
 
         const rawReferrals = await User.find({ referredBy: req.userId }).select('username createdAt').sort({ createdAt: -1 });
         const referralIds = rawReferrals.map(r => r._id);
-        const referralPackages = await ActivePackage.find({ userId: { $in: referralIds } });
+        const [referralPackages, referralBonusTxs] = await Promise.all([
+            ActivePackage.find({ userId: { $in: referralIds } }),
+            Transaction.find({ userId: req.userId, type: 'REFERRAL_BONUS', relatedUserId: { $in: referralIds } }).select('relatedUserId amount')
+        ]);
+
+        const bonusByRefId = {};
+        for (const tx of referralBonusTxs) {
+            const key = String(tx.relatedUserId);
+            bonusByRefId[key] = round2((bonusByRefId[key] || 0) + Number(tx.amount || 0));
+        }
 
         const { startOfWeek, endOfWeek, weekKey } = getCurrentWeekContext();
         let weeklyEligibleReferralsCount = 0;
@@ -1748,7 +1792,7 @@ app.get('/api/dashboard', auth, async (req, res) => {
         const referrals = rawReferrals.map(ref => {
             const pkgs = referralPackages.filter(p => String(p.userId) === String(ref._id));
             const totalActivatedVolume = pkgs.reduce((s, p) => s + p.price, 0);
-            const commissionGenerated = round2(totalActivatedVolume * 0.06);
+            const commissionGenerated = bonusByRefId[String(ref._id)] || 0;
             const isEligible = pkgs.length > 0;
             const activatedThisWeek = pkgs.some(p => p.purchasedAt >= startOfWeek && p.purchasedAt <= endOfWeek);
             if (activatedThisWeek) weeklyEligibleReferralsCount += 1;
@@ -1811,6 +1855,10 @@ app.get('/api/dashboard', auth, async (req, res) => {
                 telegramEnabled: settings.telegramEnabled,
                 telegramLink: settings.telegramLink
             },
+            referralSettings: {
+                enabled: settings.referralsEnabled !== false,
+                commissionPercent: Number(settings.referralCommissionPercent ?? 6)
+            },
             pendingUsdtDeposit,
             pendingNairaDeposit,
             standardPlans,
@@ -1821,13 +1869,24 @@ app.get('/api/dashboard', auth, async (req, res) => {
             notifications,
             referrals,
             weeklyRewards: {
+                enabled: settings.weeklyRewardsEnabled !== false,
                 weekKey,
                 startOfWeek,
                 endOfWeek,
                 weeklyEligibleReferralsCount,
                 builderClaimed,
                 leaderClaimed,
-                verifiedPromotionalBudget: settings.verifiedPromotionalBudget
+                verifiedPromotionalBudget: settings.verifiedPromotionalBudget,
+                builder: {
+                    name: settings.builderTierName || 'Builder',
+                    rewardAmount: Number(settings.builderRewardAmount ?? 15),
+                    requiredReferrals: Math.max(1, Number(settings.builderRequiredReferrals ?? 5))
+                },
+                leader: {
+                    name: settings.leaderTierName || 'Leader',
+                    rewardAmount: Number(settings.leaderRewardAmount ?? 40),
+                    requiredReferrals: Math.max(1, Number(settings.leaderRequiredReferrals ?? 10))
+                }
             },
             transparency: {
                 businessRegistrationNo: settings.businessRegistrationNo,
@@ -2483,12 +2542,36 @@ app.post('/api/wallet/withdraw', auth, financialActionLimiter, async (req, res) 
 app.post('/api/rewards/claim-weekly', auth, financialActionLimiter, async (req, res) => {
     try {
         const { tier } = req.body;
+        const settings = await ensureSystemSettings();
+
+        if (settings.weeklyRewardsEnabled === false) {
+            return res.status(403).json({ error: 'Weekly promotional rewards are currently paused.' });
+        }
+
+        const builderName = settings.builderTierName || 'Builder';
+        const builderAmount = round2(Number(settings.builderRewardAmount ?? 15));
+        const builderReq = Math.max(1, Math.floor(Number(settings.builderRequiredReferrals ?? 5)));
+
+        const leaderName = settings.leaderTierName || 'Leader';
+        const leaderAmount = round2(Number(settings.leaderRewardAmount ?? 40));
+        const leaderReq = Math.max(1, Math.floor(Number(settings.leaderRequiredReferrals ?? 10)));
+
         const tierConfig = {
-            BUILDER_15: { requiredReferrals: 5, rewardAmount: 15, label: 'Builder Weekly Reward ($15)' },
-            LEADER_40: { requiredReferrals: 10, rewardAmount: 40, label: 'Leader Weekly Reward ($40)' }
+            BUILDER_15: {
+                requiredReferrals: builderReq,
+                rewardAmount: builderAmount,
+                label: `${builderName} Weekly Reward ($${builderAmount})`
+            },
+            LEADER_40: {
+                requiredReferrals: leaderReq,
+                rewardAmount: leaderAmount,
+                label: `${leaderName} Weekly Reward ($${leaderAmount})`
+            }
         }[tier];
 
-        if (!tierConfig) return res.status(400).json({ error: 'Invalid weekly reward tier' });
+        if (!tierConfig || tierConfig.rewardAmount <= 0) {
+            return res.status(400).json({ error: 'Invalid weekly reward tier' });
+        }
 
         const { startOfWeek, endOfWeek, weekKey } = getCurrentWeekContext();
         const existingClaim = await WeeklyClaim.findOne({ userId: req.userId, weekKey, tier });
@@ -2508,8 +2591,6 @@ app.post('/api/rewards/claim-weekly', auth, financialActionLimiter, async (req, 
                 error: `Eligibility not met: You have ${activeRefsThisWeek.length}/${tierConfig.requiredReferrals} qualifying active referrals this week.`
             });
         }
-
-        await ensureSystemSettings();
 
         await runWithTransaction(async (session) => {
             let createdClaim;
@@ -2652,6 +2733,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
         const netBalanceDelta = round3(-plan.price + plan.dailyIncome);
         const labelPrefix = plan.category === 'HOT' ? '🔥 HOT' : 'LTRIX';
         const pkgDisplayName = (plan.name && plan.name.trim()) ? plan.name.trim() : `$${plan.price} Package`;
+        const settings = await ensureSystemSettings();
 
         await runWithTransaction(async (session) => {
             const user = await User.findOneAndUpdate(
@@ -2763,49 +2845,54 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
                 session
             );
 
-            if (user.referredBy && String(user.referredBy) !== String(user._id)) {
-                const commission = round2(plan.price * 0.06);
-                const refUser = await User.findByIdAndUpdate(
-                    user.referredBy,
-                    [
-                        {
-                            $set: {
-                                availableBalance: {
-                                    $round: [{ $add: [{ $ifNull: ['$availableBalance', 0] }, commission] }, 3]
-                                },
-                                referralEarnings: {
-                                    $round: [{ $add: [{ $ifNull: ['$referralEarnings', 0] }, commission] }, 2]
+            const referralsEnabled = settings.referralsEnabled !== false;
+            const referralPct = round2(Number(settings.referralCommissionPercent ?? 6));
+
+            if (referralsEnabled && referralPct > 0 && user.referredBy && String(user.referredBy) !== String(user._id)) {
+                const commission = round2(plan.price * (referralPct / 100));
+                if (commission > 0) {
+                    const refUser = await User.findByIdAndUpdate(
+                        user.referredBy,
+                        [
+                            {
+                                $set: {
+                                    availableBalance: {
+                                        $round: [{ $add: [{ $ifNull: ['$availableBalance', 0] }, commission] }, 3]
+                                    },
+                                    referralEarnings: {
+                                        $round: [{ $add: [{ $ifNull: ['$referralEarnings', 0] }, commission] }, 2]
+                                    }
                                 }
                             }
-                        }
-                    ],
-                    withSession(session, { new: true })
-                );
-
-                if (refUser) {
-                    await createDoc(
-                        Transaction,
-                        {
-                            userId: user.referredBy,
-                            relatedUserId: user._id,
-                            type: 'REFERRAL_BONUS',
-                            amount: commission,
-                            fee: 0,
-                            netAmount: commission,
-                            description: `6% LTRIX Referral Bonus from ${user.username}'s ${labelPrefix} ${pkgDisplayName} ($${plan.price})`
-                        },
-                        session
+                        ],
+                        withSession(session, { new: true })
                     );
 
-                    await createDoc(
-                        Notification,
-                        {
-                            userId: user.referredBy,
-                            title: '🎁 6% Referral Commission Credited!',
-                            message: `You earned $${commission.toFixed(2)} USD (6%) from ${user.username}'s $${plan.price} package activation.`
-                        },
-                        session
-                    );
+                    if (refUser) {
+                        await createDoc(
+                            Transaction,
+                            {
+                                userId: user.referredBy,
+                                relatedUserId: user._id,
+                                type: 'REFERRAL_BONUS',
+                                amount: commission,
+                                fee: 0,
+                                netAmount: commission,
+                                description: `${referralPct}% LTRIX Referral Bonus from ${user.username}'s ${labelPrefix} ${pkgDisplayName} ($${plan.price})`
+                            },
+                            session
+                        );
+
+                        await createDoc(
+                            Notification,
+                            {
+                                userId: user.referredBy,
+                                title: `🎁 ${referralPct}% Referral Commission Credited!`,
+                                message: `You earned $${commission.toFixed(2)} USD (${referralPct}%) from ${user.username}'s $${plan.price} package activation.`
+                            },
+                            session
+                        );
+                    }
                 }
             }
         });
@@ -2941,6 +3028,86 @@ app.put('/api/admin/community-settings', adminAuth, async (req, res) => {
         });
     } catch (err) {
         return handleRouteError(res, err, 'ADMIN_COMMUNITY_SETTINGS');
+    }
+});
+
+app.put('/api/admin/referral-rewards-settings', adminAuth, async (req, res) => {
+    try {
+        const {
+            referralsEnabled,
+            referralCommissionPercent,
+            weeklyRewardsEnabled,
+            verifiedPromotionalBudget,
+            builderTierName,
+            builderRewardAmount,
+            builderRequiredReferrals,
+            leaderTierName,
+            leaderRewardAmount,
+            leaderRequiredReferrals
+        } = req.body;
+
+        const cleanRefPct = round2(Number(referralCommissionPercent));
+        if (!Number.isFinite(cleanRefPct) || cleanRefPct < 0 || cleanRefPct > 100) {
+            return res.status(400).json({ error: 'Referral commission percentage must be between 0 and 100.' });
+        }
+
+        const cleanBudget = round2(Number(verifiedPromotionalBudget));
+        if (!Number.isFinite(cleanBudget) || cleanBudget < 0) {
+            return res.status(400).json({ error: 'Promotional budget must be a valid non-negative number.' });
+        }
+
+        const cleanBuilderName = String(builderTierName || '').trim().slice(0, 40) || 'Builder';
+        const cleanBuilderAmount = round2(Number(builderRewardAmount));
+        const cleanBuilderRefs = Math.floor(Number(builderRequiredReferrals));
+
+        if (!Number.isFinite(cleanBuilderAmount) || cleanBuilderAmount < 0.01 || cleanBuilderAmount > 1000000) {
+            return res.status(400).json({ error: 'Builder reward amount must be a valid positive number.' });
+        }
+        if (!Number.isFinite(cleanBuilderRefs) || cleanBuilderRefs < 1 || cleanBuilderRefs > 10000) {
+            return res.status(400).json({ error: 'Builder required referrals must be at least 1.' });
+        }
+
+        const cleanLeaderName = String(leaderTierName || '').trim().slice(0, 40) || 'Leader';
+        const cleanLeaderAmount = round2(Number(leaderRewardAmount));
+        const cleanLeaderRefs = Math.floor(Number(leaderRequiredReferrals));
+
+        if (!Number.isFinite(cleanLeaderAmount) || cleanLeaderAmount < 0.01 || cleanLeaderAmount > 1000000) {
+            return res.status(400).json({ error: 'Leader reward amount must be a valid positive number.' });
+        }
+        if (!Number.isFinite(cleanLeaderRefs) || cleanLeaderRefs < 1 || cleanLeaderRefs > 10000) {
+            return res.status(400).json({ error: 'Leader required referrals must be at least 1.' });
+        }
+
+        const updated = await SystemSetting.findOneAndUpdate(
+            { key: 'GLOBAL_CONFIG' },
+            {
+                $set: {
+                    referralsEnabled: Boolean(referralsEnabled),
+                    referralCommissionPercent: cleanRefPct,
+                    weeklyRewardsEnabled: Boolean(weeklyRewardsEnabled),
+                    verifiedPromotionalBudget: cleanBudget,
+                    builderTierName: cleanBuilderName,
+                    builderRewardAmount: cleanBuilderAmount,
+                    builderRequiredReferrals: cleanBuilderRefs,
+                    leaderTierName: cleanLeaderName,
+                    leaderRewardAmount: cleanLeaderAmount,
+                    leaderRequiredReferrals: cleanLeaderRefs
+                }
+            },
+            { new: true, upsert: true }
+        );
+
+        await logAdminAction(req, {
+            action: 'REFERRAL_REWARDS_SETTINGS_UPDATE',
+            details: `Referrals=${updated.referralsEnabled} (${updated.referralCommissionPercent}%), Weekly=${updated.weeklyRewardsEnabled}, Budget=$${updated.verifiedPromotionalBudget.toFixed(2)}, ${updated.builderTierName}=$${updated.builderRewardAmount}/${updated.builderRequiredReferrals} refs, ${updated.leaderTierName}=$${updated.leaderRewardAmount}/${updated.leaderRequiredReferrals} refs`
+        });
+
+        res.json({
+            message: 'Referral & Weekly Rewards settings saved! Changes are now live.',
+            settings: updated
+        });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_REFERRAL_REWARDS_SETTINGS');
     }
 });
 
