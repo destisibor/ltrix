@@ -351,6 +351,200 @@
         </div>
     </div>
 
+    <!-- Mandatory Withdrawal Payment Receipt Upload Portal (Non-Dismissible) -->
+    <div id="mandatory-receipt-modal"
+        class="fixed inset-0 z-[10050] hidden items-center justify-center bg-slate-950/95 backdrop-blur-md p-4 overflow-y-auto">
+        <div
+            class="bg-slate-900 border-2 border-amber-500/50 rounded-2xl shadow-2xl w-full max-w-lg overflow-hidden modal-anim-enter my-auto">
+            <div
+                class="p-5 border-b border-slate-800 bg-gradient-to-r from-amber-950/60 to-slate-900 flex justify-between items-start gap-3">
+                <div>
+                    <span id="rcpt-portal-status-pill"
+                        class="inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-extrabold uppercase tracking-wider mb-1.5">
+                        Action Required • Dashboard Locked
+                    </span>
+                    <h2 class="text-base sm:text-lg font-black tracking-wide text-white">
+                        UPLOAD WITHDRAWAL PAYMENT RECEIPT
+                    </h2>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    <button id="receipt-modal-admin-btn" type="button" onclick="switchViewFromReceiptModal('ADMIN')"
+                        class="hidden px-2.5 py-1.5 rounded-lg bg-purple-500/20 text-purple-300 border border-purple-500/30 hover:bg-purple-500/30 text-[10px] font-bold transition-colors">
+                        🛡️ Admin
+                    </button>
+                    <button type="button" onclick="logout()"
+                        class="px-2.5 py-1.5 rounded-lg bg-rose-500/15 text-rose-400 border border-rose-500/30 hover:bg-rose-500/25 text-[10px] font-bold transition-colors">
+                        Logout
+                    </button>
+                </div>
+            </div>
+
+            <form id="mandatory-receipt-form" onsubmit="submitWithdrawalReceipt(event)" class="p-5 space-y-4">
+                <p id="rcpt-portal-instruction" class="text-xs sm:text-sm text-slate-300 leading-relaxed">
+                    Your withdrawal payment has been processed and paid. Uploading your withdrawal payment receipt is
+                    <strong class="text-amber-400">mandatory</strong> before you can access your dashboard.
+                </p>
+
+                <!-- Paid Withdrawal Details Card -->
+                <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5 space-y-1.5 text-xs">
+                    <div class="flex justify-between items-center gap-2">
+                        <span class="text-slate-400">Withdrawal Reference:</span>
+                        <strong id="rcpt-wdr-ref" class="text-amber-400 font-mono">--</strong>
+                    </div>
+                    <div class="flex justify-between items-center gap-2">
+                        <span class="text-slate-400">Original Request Amount:</span>
+                        <span id="rcpt-wdr-req-amount" class="text-slate-300 font-mono">$0.00</span>
+                    </div>
+                    <div class="flex justify-between items-center gap-2">
+                        <span class="text-slate-400">Expected Net Payout:</span>
+                        <strong id="rcpt-wdr-net-amount" class="text-emerald-400 font-mono">0.00 USDT</strong>
+                    </div>
+                    <div class="flex justify-between items-center gap-2">
+                        <span class="text-slate-400 shrink-0">Payout Address:</span>
+                        <span id="rcpt-wdr-addr" class="text-slate-200 font-mono text-[10px] truncate">--</span>
+                    </div>
+                    <div id="rcpt-wdr-txid-row" class="hidden flex justify-between items-center gap-2">
+                        <span class="text-slate-400 shrink-0">Payout TXID:</span>
+                        <span id="rcpt-wdr-txid" class="text-sky-400 font-mono text-[10px] truncate">--</span>
+                    </div>
+                    <div class="flex justify-between items-center gap-2">
+                        <span class="text-slate-400">Paid At:</span>
+                        <span id="rcpt-wdr-date" class="text-slate-300 text-[11px]">--</span>
+                    </div>
+                    <p id="rcpt-pending-count-note"
+                        class="hidden text-[10px] text-amber-300 pt-1 border-t border-slate-800"></p>
+                </div>
+
+                <!-- Pending Admin Review State Banner -->
+                <div id="rcpt-pending-review-banner"
+                    class="hidden bg-amber-950/50 border border-amber-500/50 rounded-xl p-4 space-y-3">
+                    <div class="flex items-start gap-3">
+                        <span class="text-2xl shrink-0">⏳</span>
+                        <div class="space-y-1">
+                            <p class="text-sm font-extrabold text-amber-300">Receipt Submitted — Pending Admin Review
+                            </p>
+                            <p class="text-xs text-slate-300 leading-relaxed">
+                                Your payment receipt has been received and forwarded to an administrator for manual
+                                verification. Your dashboard will automatically unlock as soon as the administrator
+                                approves it.
+                            </p>
+                        </div>
+                    </div>
+                    <div id="rcpt-pending-review-meta"
+                        class="bg-slate-950/70 border border-amber-500/20 rounded-lg p-2.5 text-[11px] text-slate-300 space-y-1">
+                    </div>
+                    <button type="button" onclick="loadDashboard()"
+                        class="w-full py-2.5 rounded-lg bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 font-bold text-xs transition-colors">
+                        🔄 Check Verification Status
+                    </button>
+                </div>
+
+                <!-- Rejected Receipt Notice Banner -->
+                <div id="rcpt-rejected-banner"
+                    class="hidden bg-rose-950/60 border border-rose-500/50 rounded-xl p-3.5 space-y-1.5">
+                    <p class="text-xs font-extrabold text-rose-300">❌ Previous Payment Receipt Rejected</p>
+                    <p id="rcpt-rejected-reason" class="text-xs text-rose-100 leading-snug"></p>
+                    <p class="text-[11px] text-slate-300 pt-1">Please upload a clear, valid payment receipt matching
+                        your expected net payout below.</p>
+                </div>
+
+                <!-- Upload Form Controls (Hidden while Pending Admin Review) -->
+                <div id="rcpt-upload-controls" class="space-y-4">
+                    <!-- Optional Reference / TXID Verification Input -->
+                    <div>
+                        <label class="block text-xs text-slate-400 mb-1">
+                            Transaction Reference / TXID on Receipt <span class="text-slate-500">(Optional)</span>
+                        </label>
+                        <input type="text" id="rcpt-claimed-ref" maxlength="120"
+                            placeholder="Leave blank or enter matching WDR reference / TXID"
+                            class="w-full p-2.5 rounded-lg bg-slate-950 border border-slate-700 text-xs font-mono text-white focus:outline-none focus:border-emerald-500" />
+                    </div>
+
+                    <!-- File Selection Area -->
+                    <div class="space-y-2">
+                        <label class="block text-xs font-semibold text-slate-300">
+                            Select Payment Receipt (JPG, PNG, WEBP, or PDF • Max 5 MB)
+                        </label>
+                        <input type="file" id="rcpt-file-input" class="hidden"
+                            accept=".jpg,.jpeg,.png,.webp,.pdf,image/jpeg,image/png,image/webp,application/pdf"
+                            onchange="handleReceiptFileSelection(event)" />
+                        <div class="flex items-center gap-2">
+                            <button type="button" onclick="document.getElementById('rcpt-file-input').click()"
+                                class="px-4 py-2.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 font-bold text-xs transition-colors shrink-0">
+                                📎 Choose Receipt File
+                            </button>
+                            <span id="rcpt-file-name-label" class="text-xs text-slate-400 truncate flex-1">No file
+                                selected</span>
+                        </div>
+                    </div>
+
+                    <!-- Receipt Preview (Full Uncropped Scrollable View) -->
+                    <div id="rcpt-preview-container"
+                        class="hidden bg-slate-950 border border-slate-700 rounded-xl p-3 space-y-2">
+                        <div class="flex justify-between items-center text-[11px]">
+                            <span class="text-slate-400 font-semibold">Receipt Preview</span>
+                            <button type="button" onclick="clearSelectedReceipt()"
+                                class="text-rose-400 hover:text-rose-300 font-bold">Remove</button>
+                        </div>
+                        <div id="rcpt-preview-content" class="max-h-[60vh] overflow-y-auto rounded-lg"></div>
+                    </div>
+
+                    <!-- Error Banner -->
+                    <div id="rcpt-upload-error"
+                        class="hidden p-3 rounded-lg bg-rose-950/70 border border-rose-500/50 text-rose-200 text-xs leading-snug">
+                    </div>
+
+                    <!-- Loading Indicator -->
+                    <div id="rcpt-upload-loading"
+                        class="hidden p-3 rounded-lg bg-sky-950/50 border border-sky-500/40 text-sky-200 text-xs flex items-center gap-3">
+                        <svg class="animate-spin h-4 w-4 text-sky-400 shrink-0" xmlns="http://www.w3.org/2000/svg"
+                            fill="none" viewBox="0 0 24 24">
+                            <circle class="opacity-25" cx="12" cy="12" r="10" stroke="currentColor" stroke-width="4">
+                            </circle>
+                            <path class="opacity-75" fill="currentColor" d="M4 12a8 8 0 018-8v8H4z"></path>
+                        </svg>
+                        <span>Uploading, scanning payout amount, and verifying your payment receipt...</span>
+                    </div>
+
+                    <!-- Success Message -->
+                    <div id="rcpt-upload-success"
+                        class="hidden p-3 rounded-lg bg-emerald-950/70 border border-emerald-500/50 text-emerald-200 text-xs font-semibold">
+                    </div>
+
+                    <button type="submit" id="btn-submit-withdrawal-receipt" disabled
+                        class="w-full py-3 rounded-xl bg-emerald-500 hover:bg-emerald-600 disabled:bg-slate-800 disabled:text-slate-500 disabled:cursor-not-allowed text-slate-950 font-extrabold text-sm transition-colors">
+                        Upload & Verify Payment Receipt
+                    </button>
+                </div>
+            </form>
+        </div>
+    </div>
+
+    <!-- Receipt Viewer Modal (Full Uncropped Images & PDFs) -->
+    <div id="receipt-viewer-modal"
+        class="fixed inset-0 z-[10060] hidden items-center justify-center bg-black/85 backdrop-blur-sm p-4">
+        <div
+            class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[94vh] flex flex-col overflow-hidden modal-anim-enter">
+            <div class="p-4 border-b border-slate-800 bg-slate-800/60 flex justify-between items-center gap-3">
+                <div class="min-w-0">
+                    <h3 id="receipt-viewer-title" class="text-sm sm:text-base font-bold text-white truncate">Payment
+                        Receipt</h3>
+                    <p id="receipt-viewer-subtitle" class="text-[11px] text-slate-400 truncate"></p>
+                </div>
+                <div class="flex items-center gap-2 shrink-0">
+                    <a id="receipt-viewer-newtab" href="#" target="_blank" rel="noopener noreferrer"
+                        class="px-3 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 text-xs font-bold transition-colors">
+                        Open in New Tab ↗
+                    </a>
+                    <button type="button" onclick="closeReceiptViewer()"
+                        class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-colors">✕</button>
+                </div>
+            </div>
+            <div id="receipt-viewer-body" class="p-4 overflow-y-auto flex-1 bg-slate-950 min-h-[320px]">
+            </div>
+        </div>
+    </div>
+
     <!-- Hamburger Sidebar Overlay -->
     <div id="mobile-menu-overlay" class="fixed inset-0 bg-black/60 z-[10000] hidden backdrop-blur-sm transition-opacity"
         onclick="toggleMobileMenu()"></div>
@@ -392,6 +586,9 @@
             <button onclick="showMenuSection('section-transparency')"
                 class="w-full text-left px-4 py-3 rounded-lg text-sm font-bold text-slate-300 hover:bg-slate-800 hover:text-sky-400 transition-colors flex items-center gap-3">🛡️
                 Transparency</button>
+            <button id="menu-btn-global-receipts" onclick="scrollToGlobalReceipts()"
+                class="w-full text-left px-4 py-3 rounded-lg text-sm font-bold text-slate-300 hover:bg-slate-800 hover:text-emerald-400 transition-colors flex items-center gap-3">🧾
+                Global Receipt History</button>
         </nav>
     </div>
 
@@ -1124,6 +1321,29 @@
         <!-- ALWAYS VISIBLE DASHBOARD HOME MODULES                      -->
         <!-- ========================================================== -->
 
+        <!-- 🧾 GLOBAL PAYMENT RECEIPT HISTORY (PLATFORM-WIDE LATEST 5 VERIFIED) -->
+        <section id="section-global-receipts"
+            class="bg-slate-900 p-4 sm:p-6 rounded-xl border border-slate-800 space-y-4">
+            <div
+                class="flex flex-col items-center text-center sm:flex-row sm:text-left justify-between gap-2 border-b border-slate-800 pb-3">
+                <div class="w-full sm:w-auto">
+                    <h2
+                        class="text-base sm:text-lg font-extrabold tracking-wide text-emerald-400 text-center sm:text-left">
+                        🧾 GLOBAL PAYMENT RECEIPT HISTORY
+                    </h2>
+                    <p class="text-[10px] sm:text-xs text-slate-400 mt-0.5 text-center sm:text-left">
+                        Centralized platform-wide feed of the 5 most recently verified withdrawal payment receipts
+                        (newest first).
+                    </p>
+                </div>
+                <span
+                    class="text-[10px] bg-emerald-500/10 text-emerald-300 border border-emerald-500/30 px-2.5 py-1 rounded-full font-bold w-fit mx-auto sm:mx-0">
+                    Latest 5 Verified Platform-Wide
+                </span>
+            </div>
+            <div id="global-receipts-list" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3"></div>
+        </section>
+
         <!-- Remaining Modules: Referrals, Notifications, Vendors, Support -->
         <section class="grid grid-cols-1 lg:grid-cols-2 gap-4 sm:gap-6">
             <!-- 🎁 Referrals -->
@@ -1273,7 +1493,7 @@
         </header>
 
         <div class="grid grid-cols-1 lg:grid-cols-3 gap-4 sm:gap-6">
-            <!-- Left Column: Settings, Hot Window, Referrals & Rewards, Community, Coupons & Vendors -->
+            <!-- Left Column: Settings, Network Fee Tolerance, Hot Window, Referrals & Rewards, Community, Coupons & Vendors -->
             <div class="space-y-4 sm:space-y-6">
                 <!-- Payment Settings -->
                 <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
@@ -1336,6 +1556,107 @@
                         <button type="submit"
                             class="w-full py-2.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 font-bold rounded text-xs transition-colors mt-4">Save
                             Settings</button>
+                    </form>
+                </div>
+
+                <!-- Withdrawal Receipt Verification & Network Fee Tolerance Settings -->
+                <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-amber-500/30 space-y-4">
+                    <h2 class="text-base sm:text-lg font-bold text-amber-400 border-b border-slate-800 pb-2">⚙️ Receipt
+                        Verification Settings</h2>
+                    <form id="receipt-tolerance-form" onsubmit="saveReceiptToleranceSettings(event)"
+                        class="space-y-3 text-[10px] sm:text-xs">
+                        <p class="text-[10px] sm:text-[11px] text-slate-400 leading-relaxed">
+                            Configure the <strong class="text-white">Maximum Acceptable Network Fee Tolerance</strong>
+                            for automatic withdrawal receipt approval. Receipts slightly below the expected net payout
+                            within this tolerance auto-verify; larger shortfalls or higher amounts go to Admin Review.
+                        </p>
+
+                        <div class="grid grid-cols-2 gap-2">
+                            <div>
+                                <label class="block text-slate-400 mb-1">Currency Scope</label>
+                                <select id="set-wdr-tolerance-currency"
+                                    class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-amber-500">
+                                    <option value="USDT">USDT (USD-Pegged)</option>
+                                    <option value="USD">USD</option>
+                                </select>
+                            </div>
+                            <div>
+                                <label class="block text-slate-400 mb-1">Network Scope</label>
+                                <select id="set-wdr-tolerance-network"
+                                    class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-amber-500">
+                                    <option value="BEP20">BEP20 (BNB Smart Chain)</option>
+                                    <option value="TRC20">TRC20</option>
+                                    <option value="ERC20">ERC20</option>
+                                </select>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label class="block text-slate-400 mb-1.5">Quick Presets (USD)</label>
+                            <div class="grid grid-cols-4 gap-1.5">
+                                <button type="button" onclick="applyTolerancePreset(0.01)"
+                                    class="py-1.5 rounded bg-slate-950 hover:bg-amber-500/20 text-amber-300 border border-slate-700 hover:border-amber-500/40 font-mono font-bold transition-colors">$0.01</button>
+                                <button type="button" onclick="applyTolerancePreset(0.02)"
+                                    class="py-1.5 rounded bg-slate-950 hover:bg-amber-500/20 text-amber-300 border border-slate-700 hover:border-amber-500/40 font-mono font-bold transition-colors">$0.02</button>
+                                <button type="button" onclick="applyTolerancePreset(0.05)"
+                                    class="py-1.5 rounded bg-slate-950 hover:bg-amber-500/20 text-amber-300 border border-slate-700 hover:border-amber-500/40 font-mono font-bold transition-colors">$0.05</button>
+                                <button type="button" onclick="applyTolerancePreset(0.10)"
+                                    class="py-1.5 rounded bg-slate-950 hover:bg-amber-500/20 text-amber-300 border border-slate-700 hover:border-amber-500/40 font-mono font-bold transition-colors">$0.10</button>
+                            </div>
+                        </div>
+
+                        <div>
+                            <label class="block text-slate-400 mb-1">Maximum Acceptable Network Fee Tolerance
+                                ($)</label>
+                            <input type="number" id="set-wdr-fee-tolerance" step="0.01" min="0" max="5" required
+                                placeholder="e.g. 0.05"
+                                class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-amber-400 font-mono font-bold focus:outline-none focus:border-amber-500" />
+                            <p id="tolerance-example-note" class="text-[10px] text-slate-500 mt-1">
+                                Example: For a $10.00 net payout with $0.05 tolerance, receipts between $9.95 and $10.00
+                                auto-verify.
+                            </p>
+                        </div>
+
+                        <div class="p-3 bg-slate-950 rounded-lg border border-slate-800 space-y-3">
+                            <p class="text-[11px] font-bold text-emerald-400">User Dashboard Display Controls</p>
+
+                            <div class="flex items-center justify-between gap-3">
+                                <div>
+                                    <span class="block text-slate-200 font-semibold">Show in User Dashboard</span>
+                                    <span class="block text-[10px] text-slate-500">Turn OFF to completely remove Global
+                                        Payment Receipt History from user dashboards.</span>
+                                </div>
+                                <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                                    <input type="checkbox" id="set-global-receipts-enabled" class="sr-only peer"
+                                        onchange="syncReceiptDisplayToggleState()" checked>
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500">
+                                    </div>
+                                </label>
+                            </div>
+
+                            <div id="desktop-receipt-toggle-row"
+                                class="flex items-center justify-between gap-3 pt-2 border-t border-slate-800 transition-opacity">
+                                <div>
+                                    <span class="block text-slate-200 font-semibold">Show on Laptop / Desktop
+                                        View</span>
+                                    <span class="block text-[10px] text-slate-500">Turn OFF to hide the display on
+                                        laptops/desktops while keeping it on mobile phones.</span>
+                                </div>
+                                <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                                    <input type="checkbox" id="set-global-receipts-desktop" class="sr-only peer"
+                                        checked>
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-sky-500">
+                                    </div>
+                                </label>
+                            </div>
+                        </div>
+
+                        <button type="submit" id="btn-save-tolerance"
+                            class="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold rounded text-xs transition-colors">
+                            Save Tolerance & Display Settings
+                        </button>
                     </form>
                 </div>
 
@@ -1641,6 +1962,53 @@
                         class="space-y-3 max-h-72 overflow-y-auto pr-1 text-[10px] sm:text-xs"></div>
                 </div>
 
+                <!-- Dedicated Withdrawal Receipt Verification Queue -->
+                <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-amber-500/40 space-y-4">
+                    <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-3">
+                        <div>
+                            <h2 class="text-base sm:text-lg font-bold text-amber-400">🧾 Withdrawal Receipt Verification
+                            </h2>
+                            <p class="text-[10px] sm:text-[11px] text-slate-400 mt-0.5">Review mismatched,
+                                out-of-tolerance, higher-amount, or unreadable withdrawal payment receipts.</p>
+                        </div>
+                        <span id="admin-failed-receipts-badge"
+                            class="text-[10px] sm:text-xs px-2.5 py-1 rounded-full bg-amber-500/20 text-amber-300 border border-amber-500/40 font-bold">0
+                            Pending Review</span>
+                    </div>
+
+                    <div class="flex flex-wrap gap-1.5 text-[10px] sm:text-[11px]">
+                        <button type="button" id="rcpt-filter-PENDING_REVIEW"
+                            onclick="setReceiptReviewFilter('PENDING_REVIEW')"
+                            class="px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold transition-colors">Pending
+                            Review</button>
+                        <button type="button" id="rcpt-filter-ALL" onclick="setReceiptReviewFilter('ALL')"
+                            class="px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors">All
+                            Submissions</button>
+                        <button type="button" id="rcpt-filter-REJECTED" onclick="setReceiptReviewFilter('REJECTED')"
+                            class="px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors">Rejected
+                            Audit</button>
+                        <button type="button" id="rcpt-filter-RESOLVED_APPROVED"
+                            onclick="setReceiptReviewFilter('RESOLVED_APPROVED')"
+                            class="px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors">Approved</button>
+                    </div>
+
+                    <div id="admin-failed-receipts-list"
+                        class="space-y-3 max-h-[28rem] overflow-y-auto pr-1 text-[10px] sm:text-xs"></div>
+                </div>
+
+                <!-- Admin View: Global Payment Receipt History (Latest 5 Verified) -->
+                <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
+                    <div class="flex justify-between items-center border-b border-slate-800 pb-2">
+                        <h2 class="text-base sm:text-lg font-bold text-emerald-400">✅ Global Payment Receipt History
+                            (Latest 5 Verified)</h2>
+                        <span
+                            class="text-[9px] sm:text-[10px] px-2 py-0.5 rounded-full bg-emerald-500/15 text-emerald-300 border border-emerald-500/30 font-bold">Verified
+                            Only</span>
+                    </div>
+                    <div id="admin-global-receipts-list"
+                        class="space-y-2 max-h-72 overflow-y-auto pr-1 text-[10px] sm:text-xs"></div>
+                </div>
+
                 <!-- Support Tickets -->
                 <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
                     <h2 class="text-base sm:text-lg font-bold text-purple-400 border-b border-slate-800 pb-2">🎧 Open
@@ -1712,6 +2080,7 @@
         // === HAMBURGER MENU LOGIC ===
 
         function toggleMobileMenu() {
+            if (isDashboardLocked) return;
             const overlay = document.getElementById('mobile-menu-overlay');
             const drawer = document.getElementById('mobile-menu-drawer');
 
@@ -1726,6 +2095,7 @@
         }
 
         function showMenuSection(sectionId) {
+            if (isDashboardLocked) return;
             // Hide all dynamic menu sections first
             const sections = document.querySelectorAll('.menu-section');
             sections.forEach(sec => sec.classList.add('hidden'));
@@ -1777,6 +2147,16 @@
         let adminPackagesMap = {};
         let adminVendorsMap = {};
         let dashboardRefreshInterval = null;
+
+        // Mandatory Receipt Upload, OCR Verification & Admin Review State
+        let isDashboardLocked = false;
+        let pendingReceiptWithdrawal = null;
+        let selectedReceiptFile = null;
+        let receiptPreviewObjectUrl = null;
+        let globalFailedReceiptsList = [];
+        let currentReceiptReviewFilter = 'PENDING_REVIEW';
+        const MAX_RECEIPT_BYTES = 5 * 1024 * 1024;
+        const ALLOWED_RECEIPT_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
 
         // Cookie-backed in-memory session state (no JWTs in localStorage)
         let isAuthenticated = false;
@@ -1889,6 +2269,11 @@
 
         // === URL REFERRAL CODE AUTO-POPULATION & SESSION RESTORE ===
         (async function initReferralAndAuth() {
+            const tolInput = document.getElementById('set-wdr-fee-tolerance');
+            if (tolInput) {
+                tolInput.addEventListener('input', updateToleranceExampleNote);
+            }
+
             const urlParams = new URLSearchParams(window.location.search);
             const refParam = urlParams.get('ref');
             if (refParam) {
@@ -2178,6 +2563,7 @@
             updateAdminPortalButtons();
 
             if (currentView === 'ADMIN' && (role === 'ADMIN' || role === 'SUPERADMIN')) {
+                closeMandatoryReceiptPortal();
                 document.getElementById('app-screen').classList.add('hidden');
                 document.getElementById('admin-screen').classList.remove('hidden');
                 document.getElementById('admin-role-display').innerText = role === 'SUPERADMIN' ? 'Super Admin Access Granted' : 'Admin Access Granted';
@@ -2185,11 +2571,16 @@
                 loadAdminData();
             } else {
                 document.getElementById('admin-screen').classList.add('hidden');
-                document.getElementById('app-screen').classList.remove('hidden');
+                // Keep #app-screen hidden until loadDashboard confirms whether a mandatory receipt upload is required
+                document.getElementById('app-screen').classList.add('hidden');
 
                 loadDashboard();
                 dashboardRefreshInterval = setInterval(() => {
-                    if (isAuthenticated && currentView === 'USER') loadDashboard();
+                    if (!isAuthenticated || currentView !== 'USER') return;
+                    const isWaitingAdminReview = isDashboardLocked && pendingReceiptWithdrawal && pendingReceiptWithdrawal.verificationStatus === 'PENDING_ADMIN_REVIEW';
+                    if (!isDashboardLocked || isWaitingAdminReview) {
+                        loadDashboard();
+                    }
                 }, 30000);
             }
         }
@@ -2221,6 +2612,13 @@
             dashboardData = null;
             adminActiveUserId = null;
 
+            isDashboardLocked = false;
+            pendingReceiptWithdrawal = null;
+            globalFailedReceiptsList = [];
+            clearSelectedReceipt();
+            closeMandatoryReceiptPortal();
+            closeReceiptViewer();
+
             updateAdminPortalButtons();
             document.getElementById('app-screen').classList.add('hidden');
             document.getElementById('admin-screen').classList.add('hidden');
@@ -2244,6 +2642,11 @@
             const res = await fetch(endpoint, config);
             const data = await res.json();
 
+            if (res.status === 423 && data.code === 'RECEIPT_REQUIRED') {
+                loadDashboard();
+                throw new Error(data.error || 'Please upload your withdrawal payment receipt first.');
+            }
+
             if (!res.ok) throw new Error(data.error || 'Something went wrong');
             return data;
         }
@@ -2252,6 +2655,700 @@
             const modal = document.getElementById('community-popup-modal');
             modal.classList.add('hidden');
             modal.classList.remove('flex');
+        }
+
+        // ==========================================
+        // MANDATORY RECEIPT UPLOAD, OCR VERIFICATION & GLOBAL HISTORY
+        // ==========================================
+
+        function applyGlobalReceiptDisplayVisibility(displaySettings) {
+            const enabled = displaySettings ? displaySettings.enabled !== false : true;
+            const showOnDesktop = displaySettings ? displaySettings.showOnDesktop !== false : true;
+
+            const section = document.getElementById('section-global-receipts');
+            const menuBtn = document.getElementById('menu-btn-global-receipts');
+
+            if (section) {
+                section.classList.remove('hidden', 'md:hidden');
+                if (!enabled) {
+                    section.classList.add('hidden');
+                } else if (!showOnDesktop) {
+                    section.classList.add('md:hidden');
+                }
+            }
+
+            if (menuBtn) {
+                menuBtn.classList.remove('hidden', 'md:hidden', 'flex');
+                if (!enabled) {
+                    menuBtn.classList.add('hidden');
+                } else if (!showOnDesktop) {
+                    menuBtn.classList.add('flex', 'md:hidden');
+                } else {
+                    menuBtn.classList.add('flex');
+                }
+            }
+
+            return enabled;
+        }
+
+        function syncReceiptDisplayToggleState() {
+            const masterToggle = document.getElementById('set-global-receipts-enabled');
+            const desktopToggle = document.getElementById('set-global-receipts-desktop');
+            const desktopRow = document.getElementById('desktop-receipt-toggle-row');
+            if (!masterToggle || !desktopToggle) return;
+
+            const isEnabled = masterToggle.checked;
+            desktopToggle.disabled = !isEnabled;
+            if (desktopRow) {
+                desktopRow.classList.toggle('opacity-40', !isEnabled);
+                desktopRow.classList.toggle('pointer-events-none', !isEnabled);
+            }
+        }
+
+        function scrollToGlobalReceipts() {
+            if (isDashboardLocked) return;
+            toggleMobileMenu();
+            const sec = document.getElementById('section-global-receipts');
+            if (sec && !sec.classList.contains('hidden')) {
+                sec.scrollIntoView({ behavior: 'smooth', block: 'start' });
+            }
+        }
+
+        function switchViewFromReceiptModal(view) {
+            if (view === 'ADMIN' && (role === 'ADMIN' || role === 'SUPERADMIN')) {
+                closeMandatoryReceiptPortal();
+                switchView('ADMIN');
+            }
+        }
+
+        function openMandatoryReceiptPortal(withdrawal, pendingCount = 1) {
+            document.getElementById('rcpt-wdr-ref').innerText = withdrawal.reference || withdrawal._id;
+            document.getElementById('rcpt-wdr-req-amount').innerText = `$${Number(withdrawal.amount || 0).toFixed(2)}`;
+            document.getElementById('rcpt-wdr-net-amount').innerText = `${Number(withdrawal.netPayout || 0).toFixed(2)} USDT`;
+            document.getElementById('rcpt-wdr-addr').innerText = withdrawal.withdrawalAddress || 'N/A';
+            document.getElementById('rcpt-wdr-date').innerText =
+                new Date(withdrawal.paidAt || withdrawal.createdAt).toLocaleString();
+
+            const txidRow = document.getElementById('rcpt-wdr-txid-row');
+            if (withdrawal.payoutTxid) {
+                document.getElementById('rcpt-wdr-txid').innerText = withdrawal.payoutTxid;
+                txidRow.classList.remove('hidden');
+            } else {
+                txidRow.classList.add('hidden');
+            }
+
+            const countNote = document.getElementById('rcpt-pending-count-note');
+            if (pendingCount > 1) {
+                countNote.innerText = `Note: You have ${pendingCount} paid withdrawals requiring receipt verification (showing 1 of ${pendingCount}).`;
+                countNote.classList.remove('hidden');
+            } else {
+                countNote.classList.add('hidden');
+            }
+
+            const adminBtn = document.getElementById('receipt-modal-admin-btn');
+            if (adminBtn) {
+                adminBtn.classList.toggle('hidden', role !== 'ADMIN' && role !== 'SUPERADMIN');
+            }
+
+            const statusPill = document.getElementById('rcpt-portal-status-pill');
+            const instructionEl = document.getElementById('rcpt-portal-instruction');
+            const pendingBanner = document.getElementById('rcpt-pending-review-banner');
+            const pendingMeta = document.getElementById('rcpt-pending-review-meta');
+            const rejectedBanner = document.getElementById('rcpt-rejected-banner');
+            const rejectedReasonEl = document.getElementById('rcpt-rejected-reason');
+            const uploadControls = document.getElementById('rcpt-upload-controls');
+
+            const vStatus = withdrawal.verificationStatus || 'AWAITING_UPLOAD';
+
+            document.getElementById('rcpt-upload-error').classList.add('hidden');
+            document.getElementById('rcpt-upload-success').classList.add('hidden');
+            document.getElementById('rcpt-upload-loading').classList.add('hidden');
+
+            if (vStatus === 'PENDING_ADMIN_REVIEW') {
+                statusPill.innerText = 'Pending Admin Review • Dashboard Locked';
+                statusPill.className = 'inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-extrabold uppercase tracking-wider mb-1.5';
+                instructionEl.innerHTML = 'Your payment receipt has been submitted and is currently awaiting <strong class="text-amber-400">Admin Verification</strong>. Your dashboard remains restricted until approval.';
+
+                const sub = withdrawal.pendingSubmission || null;
+                let metaHtml = `<p>Status: <strong class="text-amber-300">Pending Admin Review</strong></p>`;
+                if (sub) {
+                    if (sub.originalFileName) {
+                        metaHtml += `<p>Submitted File: <span class="text-white font-mono">${escapeHtml(sub.originalFileName)}</span></p>`;
+                    }
+                    if (sub.submittedAt) {
+                        metaHtml += `<p>Submitted At: <span class="text-slate-200">${escapeHtml(new Date(sub.submittedAt).toLocaleString())}</span></p>`;
+                    }
+                }
+                pendingMeta.innerHTML = metaHtml;
+
+                pendingBanner.classList.remove('hidden');
+                rejectedBanner.classList.add('hidden');
+                uploadControls.classList.add('hidden');
+            } else if (vStatus === 'REJECTED') {
+                statusPill.innerText = 'Receipt Rejected • Re-Upload Required';
+                statusPill.className = 'inline-block px-2 py-0.5 rounded bg-rose-500/20 border border-rose-500/40 text-rose-300 text-[10px] font-extrabold uppercase tracking-wider mb-1.5';
+                instructionEl.innerHTML = 'Your previous receipt could not be approved. Uploading a valid payment receipt matching your <strong class="text-emerald-400">Expected Net Payout</strong> is mandatory to unlock your dashboard.';
+
+                rejectedReasonEl.innerText = withdrawal.rejectionReason || 'The submitted payment receipt did not match the expected withdrawal payout.';
+                pendingBanner.classList.add('hidden');
+                rejectedBanner.classList.remove('hidden');
+                uploadControls.classList.remove('hidden');
+            } else {
+                statusPill.innerText = 'Action Required • Dashboard Locked';
+                statusPill.className = 'inline-block px-2 py-0.5 rounded bg-amber-500/20 border border-amber-500/40 text-amber-300 text-[10px] font-extrabold uppercase tracking-wider mb-1.5';
+                instructionEl.innerHTML = 'Your withdrawal payment has been processed and paid. Uploading your withdrawal payment receipt is <strong class="text-amber-400">mandatory</strong> before you can access your dashboard.';
+
+                pendingBanner.classList.add('hidden');
+                rejectedBanner.classList.add('hidden');
+                uploadControls.classList.remove('hidden');
+            }
+
+            const modal = document.getElementById('mandatory-receipt-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function closeMandatoryReceiptPortal() {
+            const modal = document.getElementById('mandatory-receipt-modal');
+            if (modal) {
+                modal.classList.add('hidden');
+                modal.classList.remove('flex');
+            }
+        }
+
+        function clearSelectedReceipt() {
+            selectedReceiptFile = null;
+            if (receiptPreviewObjectUrl) {
+                URL.revokeObjectURL(receiptPreviewObjectUrl);
+                receiptPreviewObjectUrl = null;
+            }
+            const input = document.getElementById('rcpt-file-input');
+            if (input) input.value = '';
+            const label = document.getElementById('rcpt-file-name-label');
+            if (label) label.innerText = 'No file selected';
+            const previewWrap = document.getElementById('rcpt-preview-container');
+            if (previewWrap) previewWrap.classList.add('hidden');
+            const previewContent = document.getElementById('rcpt-preview-content');
+            if (previewContent) previewContent.innerHTML = '';
+            const submitBtn = document.getElementById('btn-submit-withdrawal-receipt');
+            if (submitBtn) submitBtn.disabled = true;
+        }
+
+        function handleReceiptFileSelection(event) {
+            const errorBox = document.getElementById('rcpt-upload-error');
+            errorBox.classList.add('hidden');
+            document.getElementById('rcpt-upload-success').classList.add('hidden');
+
+            const file = event.target.files && event.target.files[0];
+            if (!file) {
+                clearSelectedReceipt();
+                return;
+            }
+
+            const lowerName = file.name.toLowerCase();
+            const validExt = /\.(jpg|jpeg|png|webp|pdf)$/.test(lowerName);
+            const normalizedType = file.type === 'image/jpg' ? 'image/jpeg' : file.type;
+
+            if (!ALLOWED_RECEIPT_MIMES.includes(normalizedType) || !validExt) {
+                clearSelectedReceipt();
+                errorBox.innerText = 'Invalid file format. Please select a JPG, PNG, WEBP image or PDF document.';
+                errorBox.classList.remove('hidden');
+                return;
+            }
+
+            if (file.size <= 0 || file.size > MAX_RECEIPT_BYTES) {
+                clearSelectedReceipt();
+                errorBox.innerText = 'File size must be greater than 0 KB and no larger than 5 MB.';
+                errorBox.classList.remove('hidden');
+                return;
+            }
+
+            if (receiptPreviewObjectUrl) {
+                URL.revokeObjectURL(receiptPreviewObjectUrl);
+            }
+            selectedReceiptFile = file;
+            receiptPreviewObjectUrl = URL.createObjectURL(file);
+
+            const sizeKb = (file.size / 1024).toFixed(1);
+            document.getElementById('rcpt-file-name-label').innerText = `${file.name} (${sizeKb} KB)`;
+
+            const previewContent = document.getElementById('rcpt-preview-content');
+            if (normalizedType === 'application/pdf') {
+                previewContent.innerHTML = `
+                    <div class="w-full space-y-2 text-center">
+                        <iframe src="${receiptPreviewObjectUrl}" class="w-full h-[60vh] rounded-lg border border-slate-800 bg-white"></iframe>
+                        <p class="text-[11px] text-slate-300">📄 ${escapeHtml(file.name)} (${sizeKb} KB)</p>
+                    </div>
+                `;
+            } else {
+                previewContent.innerHTML = `
+                    <img src="${receiptPreviewObjectUrl}" alt="Receipt Preview"
+                        class="w-full h-auto object-contain rounded-lg border border-slate-800" />
+                `;
+            }
+
+            document.getElementById('rcpt-preview-container').classList.remove('hidden');
+            document.getElementById('btn-submit-withdrawal-receipt').disabled = false;
+        }
+
+        async function submitWithdrawalReceipt(e) {
+            e.preventDefault();
+            if (!pendingReceiptWithdrawal || !selectedReceiptFile) return;
+
+            const errorBox = document.getElementById('rcpt-upload-error');
+            const loadingBox = document.getElementById('rcpt-upload-loading');
+            const successBox = document.getElementById('rcpt-upload-success');
+            const submitBtn = document.getElementById('btn-submit-withdrawal-receipt');
+
+            errorBox.classList.add('hidden');
+            successBox.classList.add('hidden');
+            loadingBox.classList.remove('hidden');
+            submitBtn.disabled = true;
+            submitBtn.innerText = 'Verifying Receipt...';
+
+            try {
+                const formData = new FormData();
+                formData.append('withdrawalId', pendingReceiptWithdrawal._id);
+                const claimedRef = document.getElementById('rcpt-claimed-ref').value.trim();
+                if (claimedRef) formData.append('claimedReference', claimedRef);
+                formData.append('receipt', selectedReceiptFile);
+
+                const res = await fetch('/api/receipts/upload', {
+                    method: 'POST',
+                    credentials: 'same-origin',
+                    headers: { 'X-Requested-With': 'XMLHttpRequest' },
+                    body: formData
+                });
+                const data = await res.json();
+
+                if (!res.ok) {
+                    throw new Error(data.error || 'Receipt upload failed. Dashboard remains locked.');
+                }
+
+                loadingBox.classList.add('hidden');
+                clearSelectedReceipt();
+                document.getElementById('rcpt-claimed-ref').value = '';
+
+                if (data.status === 'PENDING_ADMIN_REVIEW') {
+                    showToast(data.message, 'warning');
+                    isDashboardLocked = true;
+                    if (data.pendingReceiptWithdrawal) {
+                        pendingReceiptWithdrawal = data.pendingReceiptWithdrawal;
+                        openMandatoryReceiptPortal(data.pendingReceiptWithdrawal, data.pendingReceiptCount || 1);
+                    } else {
+                        loadDashboard();
+                    }
+                    return;
+                }
+
+                successBox.innerText = `✅ ${data.message}`;
+                successBox.classList.remove('hidden');
+                showToast(data.message, 'success');
+
+                setTimeout(() => {
+                    if (data.dashboardLocked && data.pendingReceiptWithdrawal) {
+                        pendingReceiptWithdrawal = data.pendingReceiptWithdrawal;
+                        openMandatoryReceiptPortal(data.pendingReceiptWithdrawal, data.pendingReceiptCount || 1);
+                    } else {
+                        isDashboardLocked = false;
+                        pendingReceiptWithdrawal = null;
+                        closeMandatoryReceiptPortal();
+                        loadDashboard();
+                    }
+                }, 1100);
+            } catch (err) {
+                loadingBox.classList.add('hidden');
+                errorBox.innerText = err.message;
+                errorBox.classList.remove('hidden');
+                showToast(err.message, 'error');
+                submitBtn.disabled = !selectedReceiptFile;
+            } finally {
+                submitBtn.innerText = 'Upload & Verify Payment Receipt';
+            }
+        }
+
+        function openReceiptViewer(url, title, subtitle, isPdf) {
+            if (!url || !String(url).startsWith('/api/')) return;
+            document.getElementById('receipt-viewer-title').innerText = title || 'Payment Receipt';
+            document.getElementById('receipt-viewer-subtitle').innerText = subtitle || '';
+            document.getElementById('receipt-viewer-newtab').href = url;
+
+            const body = document.getElementById('receipt-viewer-body');
+            if (isPdf) {
+                body.innerHTML = `<iframe src="${escapeHtml(url)}" class="w-full h-[78vh] rounded-lg border border-slate-800 bg-white"></iframe>`;
+            } else {
+                body.innerHTML = `<img src="${escapeHtml(url)}" alt="Payment Receipt" class="w-full max-w-2xl h-auto object-contain mx-auto block rounded-lg border border-slate-800" />`;
+            }
+
+            const modal = document.getElementById('receipt-viewer-modal');
+            modal.classList.remove('hidden');
+            modal.classList.add('flex');
+        }
+
+        function closeReceiptViewer() {
+            const modal = document.getElementById('receipt-viewer-modal');
+            if (!modal) return;
+            modal.classList.add('hidden');
+            modal.classList.remove('flex');
+            const body = document.getElementById('receipt-viewer-body');
+            if (body) body.innerHTML = '';
+        }
+
+        function renderGlobalReceiptHistory(receipts) {
+            const container = document.getElementById('global-receipts-list');
+            if (!container) return;
+
+            if (!Array.isArray(receipts) || receipts.length === 0) {
+                container.innerHTML = `
+                    <div class="col-span-full bg-slate-950 p-5 rounded-xl border border-slate-800 text-center text-xs text-slate-400">
+                        No verified global withdrawal payment receipts have been published yet.
+                    </div>
+                `;
+                return;
+            }
+
+            container.innerHTML = receipts.map(r => {
+                const uploadedStr = new Date(r.uploadedAt).toLocaleString();
+                const isAdminVerified = r.verificationStatus === 'ADMIN_VERIFIED';
+                const statusLabel = isAdminVerified ? 'Admin Verified' : 'Auto-Verified';
+                const statusClass = isAdminVerified
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
+                const subtitle = `${r.userAccountLabel} • ${r.withdrawalReference} • Net Paid: ${Number(r.withdrawalNetPayout || 0).toFixed(2)} USDT`;
+
+                return `
+                    <div class="bg-slate-950 border border-slate-800 rounded-xl p-3.5 flex flex-col justify-between gap-3">
+                        <div class="space-y-1.5 text-xs">
+                            <div class="flex justify-between items-start gap-2">
+                                <p class="font-bold text-white truncate">${escapeHtml(r.userAccountLabel || r.username)}</p>
+                                <span class="px-2 py-0.5 rounded bg-emerald-500/15 text-emerald-400 border border-emerald-500/30 text-[10px] font-mono font-bold shrink-0">
+                                    $${Number(r.withdrawalAmount || 0).toFixed(2)}
+                                </span>
+                            </div>
+                            <div class="flex flex-wrap justify-between items-center gap-1">
+                                <p class="text-[10px] text-amber-400 font-mono truncate">Ref: ${escapeHtml(r.withdrawalReference)}</p>
+                                <span class="px-2 py-0.5 rounded border text-[9px] font-bold ${statusClass}">✓ ${escapeHtml(statusLabel)}</span>
+                            </div>
+                            <p class="text-[10px] text-slate-400">Net Paid: <strong class="text-slate-200">${Number(r.withdrawalNetPayout || 0).toFixed(2)} USDT</strong></p>
+                            <p class="text-[10px] text-slate-500">Uploaded: ${escapeHtml(uploadedStr)}</p>
+                        </div>
+
+                        <div class="rounded-lg border border-slate-800 bg-slate-900/70 p-2 overflow-hidden">
+                            ${r.isPdf ? `
+                                <div class="p-4 flex flex-col items-center justify-center gap-2 text-center">
+                                    <span class="text-2xl">📄</span>
+                                    <p class="text-[10px] text-slate-300 truncate max-w-full">${escapeHtml(r.originalFileName || 'Receipt.pdf')}</p>
+                                </div>
+                            ` : `
+                                <img src="${escapeHtml(r.fileUrl)}" alt="Receipt ${escapeHtml(r.withdrawalReference)}"
+                                    loading="lazy" class="w-full h-auto object-contain rounded cursor-pointer hover:opacity-90 transition-opacity"
+                                    data-url="${escapeHtml(r.fileUrl)}" data-title="Receipt: ${escapeHtml(r.withdrawalReference)}" data-sub="${escapeHtml(subtitle)}"
+                                    onclick="openReceiptViewer(this.dataset.url, this.dataset.title, this.dataset.sub, false)" />
+                            `}
+                        </div>
+
+                        <button type="button"
+                            data-url="${escapeHtml(r.fileUrl)}" data-title="Receipt: ${escapeHtml(r.withdrawalReference)}" data-sub="${escapeHtml(subtitle)}"
+                            onclick="openReceiptViewer(this.dataset.url, this.dataset.title, this.dataset.sub, ${Boolean(r.isPdf)})"
+                            class="w-full py-2 rounded-lg bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 text-xs font-bold transition-colors">
+                            ${r.isPdf ? '📄 View PDF Receipt' : '🔍 View Receipt Image'}
+                        </button>
+                    </div>
+                `;
+            }).join('');
+        }
+
+        // === EMBEDDED ADMIN RECEIPT TOLERANCE & VERIFICATION QUEUE ===
+
+        function applyTolerancePreset(value) {
+            const input = document.getElementById('set-wdr-fee-tolerance');
+            if (!input) return;
+            input.value = Number(value).toFixed(2);
+            updateToleranceExampleNote();
+        }
+
+        function updateToleranceExampleNote() {
+            const input = document.getElementById('set-wdr-fee-tolerance');
+            const note = document.getElementById('tolerance-example-note');
+            if (!input || !note) return;
+
+            const tol = Math.max(0, parseFloat(input.value) || 0);
+            const minAccepted = Math.max(0, 10 - tol);
+            note.innerText = `Example: For a $10.00 net payout with $${tol.toFixed(2)} tolerance, receipts between $${minAccepted.toFixed(2)} and $10.00 auto-verify.`;
+        }
+
+        async function saveReceiptToleranceSettings(e) {
+            e.preventDefault();
+            const toleranceVal = parseFloat(document.getElementById('set-wdr-fee-tolerance').value);
+            const currencyVal = document.getElementById('set-wdr-tolerance-currency').value;
+            const networkVal = document.getElementById('set-wdr-tolerance-network').value;
+            const globalReceiptsDisplayEnabled = document.getElementById('set-global-receipts-enabled')?.checked !== false;
+            const globalReceiptsShowOnDesktop = document.getElementById('set-global-receipts-desktop')?.checked !== false;
+
+            if (!Number.isFinite(toleranceVal) || toleranceVal < 0 || toleranceVal > 5) {
+                return showToast('Network fee tolerance must be between $0.00 and $5.00.', 'error');
+            }
+
+            const btn = document.getElementById('btn-save-tolerance');
+            const originalText = btn.innerText;
+            btn.disabled = true;
+            btn.innerText = 'Saving...';
+
+            try {
+                const data = await apiCall('/api/admin/receipt-verification-settings', 'PUT', {
+                    withdrawalNetworkFeeToleranceUsd: toleranceVal,
+                    withdrawalToleranceCurrency: currencyVal,
+                    withdrawalToleranceNetwork: networkVal,
+                    globalReceiptsDisplayEnabled,
+                    globalReceiptsShowOnDesktop
+                });
+                showToast(data.message, 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            } finally {
+                btn.disabled = false;
+                btn.innerText = originalText;
+            }
+        }
+
+        function setReceiptReviewFilter(filter) {
+            currentReceiptReviewFilter = filter;
+            ['PENDING_REVIEW', 'ALL', 'REJECTED', 'RESOLVED_APPROVED'].forEach(tab => {
+                const btn = document.getElementById(`rcpt-filter-${tab}`);
+                if (!btn) return;
+                if (tab === filter) {
+                    btn.className = 'px-3 py-1.5 rounded bg-amber-500 text-slate-950 font-bold transition-colors';
+                } else {
+                    btn.className = 'px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors';
+                }
+            });
+            renderAdminFailedReceipts();
+        }
+
+        function formatFeeDiffDisplay(diffVal) {
+            if (diffVal === null || diffVal === undefined || !Number.isFinite(Number(diffVal))) {
+                return { text: 'N/A (Unreadable)', colorClass: 'text-amber-300' };
+            }
+            const num = Number(diffVal);
+            if (Math.abs(num) < 0.0001) {
+                return { text: '$0.00 (Exact)', colorClass: 'text-emerald-400' };
+            }
+            if (num < 0) {
+                return { text: `-$${Math.abs(num).toFixed(2)} (Lower)`, colorClass: 'text-amber-400' };
+            }
+            return { text: `+$${num.toFixed(2)} (Higher)`, colorClass: 'text-rose-400' };
+        }
+
+        function renderAdminGlobalReceipts(receipts) {
+            const container = document.getElementById('admin-global-receipts-list');
+            if (!container) return;
+
+            container.innerHTML = (receipts || []).map(r => {
+                const subtitle = `${r.userAccountLabel} • ${r.withdrawalReference} • Net Paid: $${Number(r.withdrawalNetPayout || 0).toFixed(2)}`;
+                const isAdminVerified = r.verificationStatus === 'ADMIN_VERIFIED';
+                const badgeLabel = isAdminVerified ? 'Admin Verified' : 'Auto-Verified';
+                const badgeClass = isAdminVerified
+                    ? 'bg-sky-500/15 text-sky-300 border-sky-500/30'
+                    : 'bg-emerald-500/15 text-emerald-300 border-emerald-500/30';
+
+                return `
+                    <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col sm:flex-row justify-between sm:items-center gap-2">
+                        <div class="min-w-0 space-y-0.5">
+                            <div class="flex flex-wrap items-center gap-2">
+                                <p class="font-bold text-white truncate">${escapeHtml(r.userAccountLabel)} <span class="text-amber-400 font-mono">(${escapeHtml(r.withdrawalReference)})</span></p>
+                                <span class="px-2 py-0.5 rounded border text-[9px] font-bold ${badgeClass}">✓ ${escapeHtml(badgeLabel)}</span>
+                            </div>
+                            <p class="text-slate-400 text-[10px]">
+                                Req: $${Number(r.withdrawalAmount || 0).toFixed(2)} | Net Paid: <strong class="text-emerald-400">${Number(r.withdrawalNetPayout || 0).toFixed(2)} USDT</strong>
+                                ${r.detectedAmount !== null && r.detectedAmount !== undefined ? ` | Receipt: $${Number(r.detectedAmount).toFixed(2)}` : ''}
+                                • ${escapeHtml(new Date(r.uploadedAt).toLocaleString())}
+                            </p>
+                        </div>
+                        <button type="button"
+                            data-url="${escapeHtml(r.fileUrl)}" data-title="Global Verified Receipt: ${escapeHtml(r.withdrawalReference)}" data-sub="${escapeHtml(subtitle)}"
+                            onclick="openReceiptViewer(this.dataset.url, this.dataset.title, this.dataset.sub, ${Boolean(r.isPdf)})"
+                            class="px-3 py-1.5 bg-emerald-500/20 text-emerald-300 border border-emerald-500/30 hover:bg-emerald-500/30 rounded text-[10px] font-bold shrink-0 transition-colors">
+                            ${r.isPdf ? 'View PDF' : 'View Image'}
+                        </button>
+                    </div>
+                `;
+            }).join('') || '<p class="text-slate-500 text-center py-2">No verified global receipts stored yet.</p>';
+        }
+
+        function renderAdminFailedReceipts(failedList = null) {
+            if (Array.isArray(failedList)) {
+                globalFailedReceiptsList = failedList;
+            }
+
+            const container = document.getElementById('admin-failed-receipts-list');
+            const badge = document.getElementById('admin-failed-receipts-badge');
+            if (!container) return;
+
+            const pendingCount = globalFailedReceiptsList.filter(f => f.reviewStatus === 'PENDING_REVIEW').length;
+            if (badge) badge.innerText = `${pendingCount} Pending Review`;
+
+            let filtered = globalFailedReceiptsList;
+            if (currentReceiptReviewFilter !== 'ALL') {
+                if (currentReceiptReviewFilter === 'REJECTED') {
+                    filtered = globalFailedReceiptsList.filter(f => f.reviewStatus === 'REJECTED' || f.reviewStatus === 'DISMISSED');
+                } else {
+                    filtered = globalFailedReceiptsList.filter(f => f.reviewStatus === currentReceiptReviewFilter);
+                }
+            }
+
+            container.innerHTML = filtered.map(f => {
+                const isPdf = f.mimeType === 'application/pdf';
+                const hasFile = Boolean(f.cloudinaryPublicId);
+                const fileUrl = `/api/admin/failed-receipts/${f._id}/file`;
+                const isPending = f.reviewStatus === 'PENDING_REVIEW';
+
+                const wdrObj = (f.withdrawalTransactionId && typeof f.withdrawalTransactionId === 'object') ? f.withdrawalTransactionId : null;
+                const wdrIdStr = wdrObj ? (wdrObj._id || '') : (f.withdrawalTransactionId || '');
+                const alreadyVerified = Boolean(wdrObj && wdrObj.receiptUploaded);
+                const canAccept = isPending && hasFile && Boolean(wdrIdStr) && !alreadyVerified;
+                const canReject = isPending && !alreadyVerified;
+
+                const userObj = (f.userId && typeof f.userId === 'object') ? f.userId : null;
+                const accountId = userObj ? (userObj._id || '') : (f.userId || '');
+                const userName = f.username || userObj?.username || 'Unknown';
+                const userEmail = f.userEmail || userObj?.email || '';
+
+                const hasDetected = f.detectedAmount !== null && f.detectedAmount !== undefined && Number.isFinite(Number(f.detectedAmount));
+                const detectedLabel = hasDetected
+                    ? `$${Number(f.detectedAmount).toFixed(2)}${f.detectedCurrency ? ` ${f.detectedCurrency}` : ''}`
+                    : 'Unreadable';
+
+                const diffDisplay = formatFeeDiffDisplay(f.feeDifference);
+
+                const statusBadge = f.reviewStatus === 'PENDING_REVIEW'
+                    ? 'bg-amber-500/20 text-amber-300 border-amber-500/40'
+                    : f.reviewStatus === 'RESOLVED_APPROVED'
+                        ? 'bg-emerald-500/20 text-emerald-300 border-emerald-500/40'
+                        : 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+
+                const statusText = f.reviewStatus === 'PENDING_REVIEW'
+                    ? 'PENDING ADMIN REVIEW'
+                    : f.reviewStatus === 'RESOLVED_APPROVED'
+                        ? 'VERIFIED (ADMIN APPROVED)'
+                        : 'REJECTED';
+
+                return `
+                    <div class="bg-slate-950 p-3 rounded-xl border ${isPending ? 'border-amber-500/40' : 'border-slate-800'} space-y-2.5">
+                        <div class="flex flex-wrap justify-between items-start gap-2">
+                            <div class="space-y-0.5 min-w-0">
+                                <p class="font-bold text-white">
+                                    ${escapeHtml(userName)}
+                                    ${userEmail ? `<span class="text-slate-400 font-normal">(${escapeHtml(userEmail)})</span>` : ''}
+                                </p>
+                                <p class="text-[9px] text-slate-400 font-mono">
+                                    Account ID: <span class="text-slate-300">${escapeHtml(accountId || 'N/A')}</span>
+                                </p>
+                                <p class="text-[10px] text-amber-400 font-mono">
+                                    Withdrawal Ref: <strong>${escapeHtml(f.withdrawalReference || wdrIdStr || 'N/A')}</strong>
+                                </p>
+                                ${f.submittedReference ? `<p class="text-[10px] text-rose-400 font-mono">Submitted/Detected Ref: ${escapeHtml(f.submittedReference)}</p>` : ''}
+                            </div>
+                            <div class="flex flex-col items-end gap-1 shrink-0">
+                                <span class="px-2 py-0.5 rounded border text-[9px] font-bold bg-rose-500/15 text-rose-300 border-rose-500/40">
+                                    ${escapeHtml(f.failureReason)}
+                                </span>
+                                <span class="px-2 py-0.5 rounded border text-[9px] font-bold ${statusBadge}">
+                                    ${escapeHtml(statusText)}
+                                </span>
+                            </div>
+                        </div>
+
+                        <div class="grid grid-cols-2 sm:grid-cols-4 gap-2 bg-slate-900 p-2.5 rounded-lg border border-slate-800 text-[10px]">
+                            <div>
+                                <p class="text-[8px] text-slate-400 uppercase">Original Request</p>
+                                <p class="font-mono font-bold text-white">$${Number(f.withdrawalAmount || 0).toFixed(2)}</p>
+                            </div>
+                            <div>
+                                <p class="text-[8px] text-slate-400 uppercase">Expected Net Payout</p>
+                                <p class="font-mono font-bold text-emerald-400">$${Number(f.withdrawalNetPayout || 0).toFixed(2)}</p>
+                            </div>
+                            <div>
+                                <p class="text-[8px] text-slate-400 uppercase">Detected on Receipt</p>
+                                <p class="font-mono font-bold ${hasDetected ? 'text-sky-400' : 'text-amber-300'}">${escapeHtml(detectedLabel)}</p>
+                            </div>
+                            <div>
+                                <p class="text-[8px] text-slate-400 uppercase">Fee Difference</p>
+                                <p class="font-mono font-bold ${diffDisplay.colorClass}">${escapeHtml(diffDisplay.text)}</p>
+                            </div>
+                        </div>
+
+                        ${(f.detectedFeeAmount !== null && f.detectedFeeAmount !== undefined) ? `
+                            <p class="text-[9px] text-slate-400">
+                                Separately displayed receipt fee: <strong class="text-slate-200 font-mono">$${Number(f.detectedFeeAmount).toFixed(2)}</strong>
+                                ${f.toleranceApplied !== undefined ? ` • Max Tolerance: <strong class="text-amber-300 font-mono">$${Number(f.toleranceApplied).toFixed(2)}</strong>` : ''}
+                            </p>
+                        ` : (f.toleranceApplied !== undefined ? `
+                            <p class="text-[9px] text-slate-400">
+                                Configured Max Tolerance at submission: <strong class="text-amber-300 font-mono">$${Number(f.toleranceApplied).toFixed(2)}</strong>
+                            </p>
+                        ` : '')}
+
+                        <p class="text-slate-300 bg-slate-900/70 p-2 rounded border border-slate-800 text-[10px] leading-snug">
+                            ${escapeHtml(f.failureDetails)}
+                        </p>
+
+                        ${f.adminNote ? `<p class="text-[10px] text-indigo-300">Admin Note (${escapeHtml(f.reviewedBy || 'Admin')}): ${escapeHtml(f.adminNote)}</p>` : ''}
+
+                        <div class="flex flex-wrap justify-between items-center gap-2 pt-1 border-t border-slate-800/80">
+                            <span class="text-[9px] text-slate-500">Submitted: ${escapeHtml(new Date(f.createdAt).toLocaleString())}</span>
+                            <div class="flex flex-wrap gap-1.5">
+                                ${hasFile ? `
+                                    <button type="button"
+                                        data-url="${escapeHtml(fileUrl)}" data-title="Receipt Verification: ${escapeHtml(f.withdrawalReference || 'N/A')}" data-sub="${escapeHtml(userName)} • Expected Net: $${Number(f.withdrawalNetPayout || 0).toFixed(2)} • Detected: ${escapeHtml(detectedLabel)}"
+                                        onclick="openReceiptViewer(this.dataset.url, this.dataset.title, this.dataset.sub, ${isPdf})"
+                                        class="px-2.5 py-1.5 bg-sky-500/20 text-sky-300 border border-sky-500/30 hover:bg-sky-500/30 rounded text-[10px] font-bold transition-colors">
+                                        👁️ ${isPdf ? 'View PDF' : 'View Image'}
+                                    </button>
+                                ` : ''}
+                                ${canAccept ? `
+                                    <button type="button" data-id="${escapeHtml(f._id)}" data-ref="${escapeHtml(f.withdrawalReference)}"
+                                        onclick="approveFailedReceipt(this.dataset.id, this.dataset.ref)"
+                                        class="px-2.5 py-1.5 bg-emerald-500 hover:bg-emerald-600 text-slate-950 rounded text-[10px] font-extrabold transition-colors">
+                                        ACCEPT RECEIPT
+                                    </button>
+                                ` : ''}
+                                ${canReject ? `
+                                    <button type="button" data-id="${escapeHtml(f._id)}" data-ref="${escapeHtml(f.withdrawalReference)}"
+                                        onclick="rejectFailedReceipt(this.dataset.id, this.dataset.ref)"
+                                        class="px-2.5 py-1.5 bg-rose-500/20 text-rose-300 border border-rose-500/40 hover:bg-rose-500/30 rounded text-[10px] font-extrabold transition-colors">
+                                        REJECT RECEIPT
+                                    </button>
+                                ` : ''}
+                            </div>
+                        </div>
+                    </div>
+                `;
+            }).join('') || '<p class="text-slate-500 text-center py-3">No receipt verification records match this filter.</p>';
+        }
+
+        async function approveFailedReceipt(id, ref) {
+            const note = await customPrompt('ACCEPT RECEIPT', `Accept and verify this receipt for ${ref || 'this withdrawal'}? This will publish it to the Global Payment Receipt History and unlock the user's dashboard. Optional admin note:`);
+            if (note === null) return;
+            try {
+                const data = await apiCall(`/api/admin/failed-receipts/${id}/approve`, 'POST', { adminNote: note });
+                showToast(data.message, 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        }
+
+        async function rejectFailedReceipt(id, ref) {
+            const note = await customPrompt('REJECT RECEIPT', `Enter rejection reason for ${ref || 'this withdrawal'} (the user will be notified, their dashboard will remain locked, and they must upload a replacement receipt):`);
+            if (note === null) return;
+            try {
+                const data = await apiCall(`/api/admin/failed-receipts/${id}/reject`, 'POST', { adminNote: note });
+                showToast(data.message, 'warning');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
         }
 
         // ==========================================
@@ -2318,6 +3415,24 @@
         async function loadDashboard() {
             try {
                 const data = await apiCall('/api/dashboard');
+
+                // Server-enforced mandatory withdrawal payment receipt lock
+                if (data.dashboardLocked && data.pendingReceiptWithdrawal) {
+                    isDashboardLocked = true;
+                    pendingReceiptWithdrawal = data.pendingReceiptWithdrawal;
+                    if (data.user && data.user.role) {
+                        role = data.user.role;
+                    }
+                    document.getElementById('app-screen').classList.add('hidden');
+                    openMandatoryReceiptPortal(data.pendingReceiptWithdrawal, data.pendingReceiptCount || 1);
+                    return;
+                } else {
+                    isDashboardLocked = false;
+                    pendingReceiptWithdrawal = null;
+                    closeMandatoryReceiptPortal();
+                    document.getElementById('app-screen').classList.remove('hidden');
+                }
+
                 dashboardData = data;
                 currentUser = data.user;
                 currentUser.withdrawalLimit = data.withdrawalLimit;
@@ -2336,6 +3451,15 @@
                 document.getElementById('stat-pending').innerText = `$${data.pendingIncome.toFixed(2)}`;
                 document.getElementById('stat-referral').innerText = `$${data.user.referralEarnings.toFixed(2)}`;
                 document.getElementById('stat-withdrawals').innerText = `$${(data.user.totalWithdrawals || 0).toFixed(2)}`;
+
+                // Apply Admin-controlled Global Payment Receipt History display settings
+                const receiptsVisible = applyGlobalReceiptDisplayVisibility(data.receiptDisplaySettings);
+                if (receiptsVisible) {
+                    renderGlobalReceiptHistory(data.globalReceipts || []);
+                } else {
+                    const container = document.getElementById('global-receipts-list');
+                    if (container) container.innerHTML = '';
+                }
 
                 // Render Active Telegram Vendors (Separate from Community Links)
                 renderUserVendors(data.activeVendors || []);
@@ -2497,6 +3621,7 @@
                         if (shouldShow) {
                             // Delay slightly for smooth entrance after dashboard load
                             setTimeout(() => {
+                                if (isDashboardLocked) return;
                                 const modal = document.getElementById('community-popup-modal');
                                 modal.classList.remove('hidden');
                                 modal.classList.add('flex');
@@ -3253,6 +4378,21 @@
 
                 renderAdminBankAccounts(data.settings.nairaBankAccounts || []);
 
+                // Populate Receipt Verification Network Fee Tolerance & Display Settings
+                const tolInput = document.getElementById('set-wdr-fee-tolerance');
+                if (tolInput) {
+                    tolInput.value = Number(data.settings.withdrawalNetworkFeeToleranceUsd ?? 0.05).toFixed(2);
+                    document.getElementById('set-wdr-tolerance-currency').value = data.settings.withdrawalToleranceCurrency || 'USDT';
+                    document.getElementById('set-wdr-tolerance-network').value = data.settings.withdrawalToleranceNetwork || 'BEP20';
+                    updateToleranceExampleNote();
+
+                    const masterEl = document.getElementById('set-global-receipts-enabled');
+                    const desktopEl = document.getElementById('set-global-receipts-desktop');
+                    if (masterEl) masterEl.checked = data.settings.globalReceiptsDisplayEnabled !== false;
+                    if (desktopEl) desktopEl.checked = data.settings.globalReceiptsShowOnDesktop !== false;
+                    syncReceiptDisplayToggleState();
+                }
+
                 // Safely update Community Settings (prevents dashboard crash if UI is missing)
                 const commGlobal = document.getElementById('set-comm-global');
                 if (commGlobal) {
@@ -3278,9 +4418,11 @@
                     document.getElementById('set-leader-refs').value = Number(data.settings.leaderRequiredReferrals ?? 10);
                 }
 
-                // Render Coupons & Vendors
+                // Render Coupons, Vendors, Receipt Verification Queue & Verified Global Receipts
                 renderAdminCoupons(data.coupons || []);
                 renderAdminVendors(data.vendors || []);
+                renderAdminFailedReceipts(data.failedReceipts || []);
+                renderAdminGlobalReceipts(data.globalReceipts || []);
 
                 document.getElementById('pending-deposits-list').innerHTML = data.deposits.filter(d => ['PENDING', 'PROCESSING'].includes(d.status)).map(d => `
                     <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col sm:flex-row justify-between sm:items-center gap-3">

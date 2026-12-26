@@ -9,6 +9,10 @@ const axios = require('axios');
 const crypto = require('crypto');
 const rateLimit = require('express-rate-limit');
 const path = require('path');
+const zlib = require('zlib');
+const multer = require('multer');
+const cloudinary = require('cloudinary').v2;
+const Tesseract = require('tesseract.js');
 
 const app = express();
 
@@ -24,6 +28,50 @@ if (!process.env.JWT_SECRET || String(process.env.JWT_SECRET).length < 32) {
 }
 if (!process.env.ADMIN_USERNAME || !process.env.ADMIN_PASSWORD) {
     console.warn('SECURITY WARNING: ADMIN_USERNAME and/or ADMIN_PASSWORD are not set in .env. SuperAdmin login is disabled until both are configured.');
+}
+if (!process.env.CLOUDINARY_CLOUD_NAME || !process.env.CLOUDINARY_API_KEY || !process.env.CLOUDINARY_API_SECRET) {
+    console.warn('SECURITY WARNING: CLOUDINARY_CLOUD_NAME, CLOUDINARY_API_KEY, and CLOUDINARY_API_SECRET must be set in .env for withdrawal receipt uploads.');
+}
+
+cloudinary.config({
+    cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+    api_key: process.env.CLOUDINARY_API_KEY,
+    api_secret: process.env.CLOUDINARY_API_SECRET,
+    secure: true
+});
+
+const CLOUDINARY_LIVE_FOLDER = 'ltrix/receipts';
+const CLOUDINARY_FAILED_FOLDER = 'ltrix/failed-receipts';
+const GLOBAL_RECEIPT_LIMIT = 5;
+const MAX_RECEIPT_FILE_SIZE = 5 * 1024 * 1024; // 5 MB
+const OCR_TIMEOUT_MS = 25000;
+const ALLOWED_RECEIPT_TYPES = {
+    'image/jpeg': { ext: '.jpg', allowedExts: ['.jpg', '.jpeg'] },
+    'image/png': { ext: '.png', allowedExts: ['.png'] },
+    'image/webp': { ext: '.webp', allowedExts: ['.webp'] },
+    'application/pdf': { ext: '.pdf', allowedExts: ['.pdf'] }
+};
+
+const receiptUploadMiddleware = multer({
+    storage: multer.memoryStorage(),
+    limits: {
+        fileSize: MAX_RECEIPT_FILE_SIZE,
+        files: 1
+    }
+});
+
+let globalReceiptMutexChain = Promise.resolve();
+function withGlobalReceiptLock(taskFn) {
+    const run = globalReceiptMutexChain.then(taskFn, taskFn);
+    globalReceiptMutexChain = run.catch(() => { });
+    return run;
+}
+
+let ocrQueueChain = Promise.resolve();
+function withOcrLock(taskFn) {
+    const run = ocrQueueChain.then(taskFn, taskFn);
+    ocrQueueChain = run.catch(() => { });
+    return run;
 }
 
 const AUTH_COOKIE_NAME = 'ltrix_session';
@@ -81,7 +129,7 @@ app.use((req, res, next) => {
     res.setHeader('Cross-Origin-Resource-Policy', 'same-origin');
     res.setHeader(
         'Content-Security-Policy',
-        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; img-src 'self' data: https:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
+        "default-src 'self'; script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; style-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com; img-src 'self' data: blob: https:; frame-src 'self' blob:; connect-src 'self'; font-src 'self' data:; object-src 'none'; frame-ancestors 'none'; base-uri 'self'; form-action 'self'"
     );
     if (isSecureRequest(req)) {
         res.setHeader('Strict-Transport-Security', 'max-age=31536000; includeSubDomains');
@@ -183,6 +231,14 @@ function round2(n) {
 
 function round3(n) {
     return Math.round((Number(n) + Number.EPSILON) * 1000) / 1000;
+}
+
+function toUnits4(val) {
+    return Math.round((Number(val) + Number.EPSILON) * 10000);
+}
+
+function fromUnits4(units) {
+    return Math.round(units) / 10000;
 }
 
 function isValidBep20Address(addr) {
@@ -391,6 +447,508 @@ async function runWithTransaction(workFn) {
     }
 }
 
+// ==========================================
+// CLOUDINARY, OCR & RECEIPT VERIFICATION HELPERS
+// ==========================================
+function detectFileMimeFromMagicBytes(buffer) {
+    if (!Buffer.isBuffer(buffer) || buffer.length < 12) return null;
+    if (buffer[0] === 0xff && buffer[1] === 0xd8 && buffer[2] === 0xff) return 'image/jpeg';
+    if (
+        buffer[0] === 0x89 && buffer[1] === 0x50 && buffer[2] === 0x4e && buffer[3] === 0x47 &&
+        buffer[4] === 0x0d && buffer[5] === 0x0a && buffer[6] === 0x1a && buffer[7] === 0x0a
+    ) return 'image/png';
+    if (
+        buffer.subarray(0, 4).toString('ascii') === 'RIFF' &&
+        buffer.subarray(8, 12).toString('ascii') === 'WEBP'
+    ) return 'image/webp';
+    if (buffer.subarray(0, 5).toString('ascii') === '%PDF-') return 'application/pdf';
+    return null;
+}
+
+function validateUploadedReceiptFile(file) {
+    if (!file || !Buffer.isBuffer(file.buffer) || file.buffer.length === 0) {
+        return { valid: false, error: 'Please select a valid receipt file (JPG, PNG, WEBP, or PDF).' };
+    }
+    if (file.buffer.length > MAX_RECEIPT_FILE_SIZE) {
+        return { valid: false, error: 'File exceeds the 5 MB maximum upload size limit.' };
+    }
+
+    const detectedMime = detectFileMimeFromMagicBytes(file.buffer);
+    if (!detectedMime || !ALLOWED_RECEIPT_TYPES[detectedMime]) {
+        return { valid: false, error: 'Unsupported or corrupted file. Only valid JPG, PNG, WEBP images and PDF documents are allowed.' };
+    }
+
+    const declaredMime = String(file.mimetype || '').toLowerCase() === 'image/jpg'
+        ? 'image/jpeg'
+        : String(file.mimetype || '').toLowerCase();
+    if (declaredMime && declaredMime !== detectedMime) {
+        return { valid: false, error: 'File MIME type does not match its actual binary signature.' };
+    }
+
+    const ext = path.extname(String(file.originalname || '')).toLowerCase();
+    const spec = ALLOWED_RECEIPT_TYPES[detectedMime];
+    if (!spec.allowedExts.includes(ext)) {
+        return { valid: false, error: `File extension "${ext || 'none'}" does not match the detected file format (${detectedMime}).` };
+    }
+
+    const fileSha256 = crypto.createHash('sha256').update(file.buffer).digest('hex');
+    const safeOriginalName = path.basename(String(file.originalname || `receipt${spec.ext}`)).slice(0, 140);
+
+    return {
+        valid: true,
+        detectedMime,
+        canonicalExt: spec.ext,
+        fileSize: file.buffer.length,
+        fileSha256,
+        safeOriginalName
+    };
+}
+
+function uploadBufferToCloudinary(buffer, folder, fileMeta) {
+    const isPdf = fileMeta.detectedMime === 'application/pdf';
+    const resourceType = isPdf ? 'raw' : 'image';
+    const uniqueStem = `rcpt_${Date.now()}_${crypto.randomBytes(12).toString('hex')}`;
+    const publicId = isPdf ? `${uniqueStem}.pdf` : uniqueStem;
+
+    return new Promise((resolve, reject) => {
+        const stream = cloudinary.uploader.upload_stream(
+            {
+                folder,
+                public_id: publicId,
+                resource_type: resourceType,
+                type: 'private',
+                overwrite: false
+            },
+            (err, result) => {
+                if (err || !result) {
+                    return reject(err || new Error('Cloudinary upload returned an empty response.'));
+                }
+                resolve({
+                    publicId: result.public_id,
+                    resourceType: result.resource_type || resourceType,
+                    format: isPdf ? '' : (result.format || fileMeta.canonicalExt.replace('.', '')),
+                    secureUrl: result.secure_url || ''
+                });
+            }
+        );
+        stream.end(buffer);
+    });
+}
+
+function getPrivateCloudinaryDownloadUrl(publicId, resourceType, format) {
+    const expiresAt = Math.floor(Date.now() / 1000) + 180;
+    return cloudinary.utils.private_download_url(
+        publicId,
+        resourceType === 'raw' ? '' : (format || ''),
+        {
+            resource_type: resourceType || 'image',
+            type: 'private',
+            expires_at: expiresAt
+        }
+    );
+}
+
+async function downloadBufferFromCloudinary(publicId, resourceType, format) {
+    const signedUrl = getPrivateCloudinaryDownloadUrl(publicId, resourceType, format);
+    const response = await axios.get(signedUrl, {
+        responseType: 'arraybuffer',
+        timeout: 15000,
+        maxContentLength: MAX_RECEIPT_FILE_SIZE + 1024 * 1024
+    });
+    return Buffer.from(response.data);
+}
+
+async function deleteFromCloudinary(publicId, resourceType) {
+    if (!publicId) return;
+    try {
+        await cloudinary.uploader.destroy(publicId, {
+            resource_type: resourceType || 'image',
+            type: 'private',
+            invalidate: true
+        });
+    } catch (err) {
+        console.error(`[CLOUDINARY_CLEANUP] Failed to delete ${publicId}:`, err.message || err);
+    }
+}
+
+function maskAccountLabel(username, email) {
+    const safeUser = String(username || 'Member');
+    const cleanEmail = String(email || '').trim();
+    if (!cleanEmail.includes('@')) return safeUser;
+    const [local, domain] = cleanEmail.split('@');
+    const visible = local.slice(0, Math.min(3, local.length));
+    return `${safeUser} (${visible}***@${domain})`;
+}
+
+function extractRawPdfText(buffer) {
+    const rawLatin = buffer.toString('latin1');
+    let combined = rawLatin;
+    const streamRegex = /stream\r?\n([\s\S]*?)\r?\nendstream/g;
+    let match;
+    let streamCount = 0;
+
+    while ((match = streamRegex.exec(rawLatin)) !== null && streamCount < 20) {
+        streamCount += 1;
+        try {
+            const rawStream = Buffer.from(match[1], 'latin1');
+            const inflated = zlib.inflateSync(rawStream, { maxOutputLength: 512 * 1024 });
+            combined += '\n' + inflated.toString('latin1');
+        } catch (_) {
+            // Skip non-flate or binary stream segments safely
+        }
+    }
+
+    const extractedTokens = [];
+    const literalRegex = /\(([^()\\]*(?:\\.[^()\\]*)*)\)\s*(?:Tj|'|")/g;
+    let tokMatch;
+    while ((tokMatch = literalRegex.exec(combined)) !== null && extractedTokens.length < 4000) {
+        const cleaned = tokMatch[1]
+            .replace(/\\n/g, '\n')
+            .replace(/\\r/g, ' ')
+            .replace(/\\t/g, ' ')
+            .replace(/\\([()\\])/g, '$1');
+        if (cleaned.trim()) extractedTokens.push(cleaned.trim());
+    }
+
+    const arrayRegex = /\[([\s\S]*?)\]\s*TJ/g;
+    let arrMatch;
+    while ((arrMatch = arrayRegex.exec(combined)) !== null && extractedTokens.length < 4000) {
+        const inner = arrMatch[1];
+        const parts = [];
+        const innerLit = /\(([^()\\]*(?:\\.[^()\\]*)*)\)/g;
+        let partMatch;
+        while ((partMatch = innerLit.exec(inner)) !== null) {
+            parts.push(partMatch[1].replace(/\\([()\\])/g, '$1'));
+        }
+        const joined = parts.join('').trim();
+        if (joined) extractedTokens.push(joined);
+    }
+
+    if (extractedTokens.length > 0) {
+        return {
+            text: extractedTokens.join('\n'),
+            searchableRaw: combined + '\n' + extractedTokens.join('\n')
+        };
+    }
+
+    const printableLines = combined
+        .replace(/[^\x20-\x7E\r\n]/g, ' ')
+        .split(/\r?\n/)
+        .map(l => l.trim())
+        .filter(l => l.length >= 2 && !/^(\/Type|\/Font|\/Filter|endobj|endstream|xref|trailer|startxref)/i.test(l));
+
+    return {
+        text: printableLines.slice(0, 300).join('\n'),
+        searchableRaw: combined
+    };
+}
+
+async function extractTextFromReceipt(buffer, mimeType) {
+    if (mimeType === 'application/pdf') {
+        const pdfOut = extractRawPdfText(buffer);
+        return {
+            text: pdfOut.text || '',
+            searchableRaw: pdfOut.searchableRaw || pdfOut.text || '',
+            source: 'PDF_TEXT'
+        };
+    }
+
+    return await withOcrLock(async () => {
+        let timeoutId;
+        try {
+            const timeoutPromise = new Promise((_, reject) => {
+                timeoutId = setTimeout(() => reject(new Error('OCR_TIMEOUT')), OCR_TIMEOUT_MS);
+            });
+
+            const ocrPromise = Tesseract.recognize(buffer, 'eng', {
+                logger: () => { }
+            });
+
+            const result = await Promise.race([ocrPromise, timeoutPromise]);
+            clearTimeout(timeoutId);
+            const text = String(result?.data?.text || '').trim();
+            return {
+                text,
+                searchableRaw: text,
+                source: 'OCR_IMAGE'
+            };
+        } catch (err) {
+            clearTimeout(timeoutId);
+            console.warn('[RECEIPT_OCR] Recognition failed or timed out:', err.message || err);
+            return {
+                text: '',
+                searchableRaw: '',
+                source: 'OCR_FAILED'
+            };
+        }
+    });
+}
+
+function extractUsdOrUsdtAmountsFromLine(line) {
+    const matches = [];
+    const patterns = [
+        { regex: /(?:^|[\s:(+~≈-])(\d{1,3}(?:,\d{3})*(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)\s*USDT\b/gi, currency: 'USDT' },
+        { regex: /\bUSDT\s*[:=]?\s*[+]?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)/gi, currency: 'USDT' },
+        { regex: /(?:\$|US\$)\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)/gi, currency: 'USD' },
+        { regex: /(?:^|[\s:(+~≈-])(\d{1,3}(?:,\d{3})*(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)\s*USD\b/gi, currency: 'USD' },
+        { regex: /\bUSD\s*[:=]?\s*[+]?\s*(\d{1,3}(?:,\d{3})*(?:\.\d{1,6})?|\d+(?:\.\d{1,6})?)/gi, currency: 'USD' }
+    ];
+
+    for (const { regex, currency } of patterns) {
+        let m;
+        while ((m = regex.exec(line)) !== null) {
+            const cleanedNum = String(m[1] || '').replace(/,/g, '');
+            const val = Number(cleanedNum);
+            if (Number.isFinite(val) && val > 0 && val <= 10000000) {
+                matches.push({ amount: round3(val), currency, index: m.index });
+            }
+        }
+    }
+
+    const deduped = [];
+    for (const item of matches) {
+        const exists = deduped.some(d => Math.abs(d.amount - item.amount) < 0.0001 && d.currency === item.currency);
+        if (!exists) deduped.push(item);
+    }
+    return deduped;
+}
+
+function parseReceiptAmountsFromText(rawText) {
+    const normalized = String(rawText || '')
+        .replace(/\r/g, '\n')
+        .replace(/\u00a0/g, ' ');
+
+    const lines = normalized
+        .split('\n')
+        .map(l => l.replace(/\s+/g, ' ').trim())
+        .filter(Boolean);
+
+    const priority1Candidates = [];
+    const priority2Candidates = [];
+    const priority3Candidates = [];
+    const feeCandidates = [];
+    const nonUsdCurrenciesSeen = new Set();
+
+    const rateLineRegex = /\b(exchange\s*rate|conversion\s*rate|rate\b|1\s*usd\s*[-=:]|1\s*usdt\s*[-=:])/i;
+    const feeLineRegex = /\b(network\s*fee|gas\s*fee|tx\s*fee|transaction\s*fee|processing\s*fee|service\s*fee|mining\s*fee|miner\s*fee|withdrawal\s*fee|fee\b|charge\b)/i;
+    const balanceLineRegex = /\b(available\s*balance|wallet\s*balance|current\s*balance|account\s*balance|total\s*assets|portfolio)\b/i;
+    const localFiatRegex = /(₦|\bNGN\b|\bNAIRA\b|€|\bEUR\b|£|\bGBP\b)/i;
+
+    const p1LabelRegex = /\b(crypto\s*amount|amount\s*received|received\s*amount|net\s*payout|net\s*amount|you\s*received|received|credited|deposited|transfer\s*amount|payout\s*amount)\b/i;
+    const p2LabelRegex = /\b(usd\s*value|usdt\s*value|value|amount|total|payout|withdrawal|sent|paid)\b/i;
+
+    for (const line of lines) {
+        if (rateLineRegex.test(line)) {
+            continue;
+        }
+        if (balanceLineRegex.test(line)) {
+            continue;
+        }
+
+        if (localFiatRegex.test(line)) {
+            if (/₦|\bNGN\b|\bNAIRA\b/i.test(line)) nonUsdCurrenciesSeen.add('NGN');
+            if (/€|\bEUR\b/i.test(line)) nonUsdCurrenciesSeen.add('EUR');
+            if (/£|\bGBP\b/i.test(line)) nonUsdCurrenciesSeen.add('GBP');
+        }
+
+        const extracted = extractUsdOrUsdtAmountsFromLine(line);
+        if (extracted.length === 0) continue;
+
+        if (feeLineRegex.test(line)) {
+            feeCandidates.push(...extracted);
+            continue;
+        }
+
+        if (/\b(naira\s*value|ngn\s*value|local\s*value)\b/i.test(line)) {
+            continue;
+        }
+
+        const hasSignedCrypto = /[+]\s*\d+(?:,\d{3})*(?:\.\d{1,6})?\s*USDT\b/i.test(line);
+        if (p1LabelRegex.test(line) || hasSignedCrypto) {
+            priority1Candidates.push(...extracted);
+        } else if (p2LabelRegex.test(line)) {
+            priority2Candidates.push(...extracted);
+        } else {
+            priority3Candidates.push(...extracted);
+        }
+    }
+
+    const pickPreferred = (list) => {
+        if (!list || list.length === 0) return null;
+        const usdtMatch = list.find(c => c.currency === 'USDT');
+        return usdtMatch || list[0];
+    };
+
+    const chosen =
+        pickPreferred(priority1Candidates) ||
+        pickPreferred(priority2Candidates) ||
+        pickPreferred(priority3Candidates);
+
+    const detectedFeeAmount = feeCandidates.length > 0 ? feeCandidates[0].amount : null;
+    const excerpt = lines.join(' | ').slice(0, 600);
+
+    if (!chosen) {
+        return {
+            detectedAmount: null,
+            detectedCurrency: nonUsdCurrenciesSeen.size > 0 ? Array.from(nonUsdCurrenciesSeen)[0] : '',
+            detectedFeeAmount,
+            ocrRawExcerpt: excerpt
+        };
+    }
+
+    return {
+        detectedAmount: chosen.amount,
+        detectedCurrency: chosen.currency,
+        detectedFeeAmount,
+        ocrRawExcerpt: excerpt
+    };
+}
+
+function inspectReceiptTextForReferenceMismatch(searchableRaw, withdrawal) {
+    if (!searchableRaw) return null;
+
+    const foundWdrRefs = [...new Set((searchableRaw.match(/WDR-\d{10,}-[A-F0-9]{4,}/gi) || []).map(r => r.toUpperCase()))];
+    if (foundWdrRefs.length > 0 && withdrawal.reference) {
+        const expectedRef = String(withdrawal.reference).toUpperCase();
+        if (!foundWdrRefs.includes(expectedRef)) {
+            return {
+                reason: 'TRANSACTION_MISMATCH',
+                details: `Receipt text contains withdrawal reference(s) [${foundWdrRefs.join(', ')}], which do not match expected transaction reference ${expectedRef}.`,
+                detectedRef: foundWdrRefs[0]
+            };
+        }
+    }
+
+    const expectedTxid = normalizeEvmTxid(withdrawal.txid);
+    if (expectedTxid) {
+        const foundTxids = [...new Set((searchableRaw.match(/0x[a-f0-9]{64}/gi) || []).map(h => h.toLowerCase()))];
+        if (foundTxids.length > 0 && !foundTxids.includes(expectedTxid)) {
+            return {
+                reason: 'TRANSACTION_MISMATCH',
+                details: `Receipt text contains blockchain TXID(s) [${foundTxids.join(', ')}], which do not match expected payout TXID ${expectedTxid}.`,
+                detectedRef: foundTxids[0]
+            };
+        }
+    }
+
+    return null;
+}
+
+function evaluateReceiptAmountVerification({ withdrawal, parsedReceipt, settings }) {
+    const expectedNetPayout = round2(Number(withdrawal.amount || 0) - Number(withdrawal.fee || 0));
+    const expectedCurrency = String(withdrawal.paymentCurrency || 'USDT').toUpperCase();
+    const expectedNetwork = String(withdrawal.withdrawalNetwork || 'BEP20').toUpperCase();
+    const configuredCurrency = String(settings.withdrawalToleranceCurrency || 'USDT').toUpperCase();
+    const configuredNetwork = String(settings.withdrawalToleranceNetwork || 'BEP20').toUpperCase();
+
+    const isUsdPeggedPair =
+        ['USDT', 'USD'].includes(expectedCurrency) &&
+        ['USDT', 'USD'].includes(configuredCurrency);
+    const isToleranceApplicable = isUsdPeggedPair && expectedNetwork === configuredNetwork;
+
+    const toleranceApplied = isToleranceApplicable
+        ? round2(Math.max(0, Number(settings.withdrawalNetworkFeeToleranceUsd ?? 0.05)))
+        : 0;
+
+    if (!parsedReceipt || parsedReceipt.detectedAmount === null || !Number.isFinite(parsedReceipt.detectedAmount)) {
+        const isCurrencyMismatch = Boolean(
+            parsedReceipt &&
+            parsedReceipt.detectedCurrency &&
+            !['USDT', 'USD'].includes(String(parsedReceipt.detectedCurrency).toUpperCase())
+        );
+        return {
+            decision: 'PENDING_ADMIN_REVIEW',
+            reason: isCurrencyMismatch ? 'CURRENCY_MISMATCH' : 'UNREADABLE_AMOUNT',
+            expectedNetPayout,
+            detectedAmount: null,
+            detectedCurrency: parsedReceipt?.detectedCurrency || '',
+            detectedFeeAmount: parsedReceipt?.detectedFeeAmount ?? null,
+            feeDifference: null,
+            toleranceApplied,
+            details: isCurrencyMismatch
+                ? `Uploaded receipt only displayed a non-USD currency (${parsedReceipt.detectedCurrency}). USD network fee tolerance cannot be applied automatically; forwarded for manual admin review.`
+                : 'Could not automatically read a valid payment amount from the uploaded receipt (blurry, cropped, or scanned image). Forwarded for manual admin review.'
+        };
+    }
+
+    const detectedCurrency = String(parsedReceipt.detectedCurrency || '').toUpperCase();
+    if (isUsdPeggedPair && !['USDT', 'USD'].includes(detectedCurrency)) {
+        return {
+            decision: 'PENDING_ADMIN_REVIEW',
+            reason: 'CURRENCY_MISMATCH',
+            expectedNetPayout,
+            detectedAmount: parsedReceipt.detectedAmount,
+            detectedCurrency,
+            detectedFeeAmount: parsedReceipt.detectedFeeAmount ?? null,
+            feeDifference: null,
+            toleranceApplied,
+            details: `Detected receipt currency (${detectedCurrency}) does not match expected payout currency (${expectedCurrency}). Forwarded for manual admin review.`
+        };
+    }
+
+    const expectedUnits = toUnits4(expectedNetPayout);
+    const detectedUnits = toUnits4(parsedReceipt.detectedAmount);
+    const toleranceUnits = toUnits4(toleranceApplied);
+
+    const signedDiffUnits = detectedUnits - expectedUnits;
+    const shortfallUnits = expectedUnits - detectedUnits;
+    const signedDiff = fromUnits4(signedDiffUnits);
+
+    if (signedDiffUnits === 0) {
+        return {
+            decision: 'AUTO_VERIFIED',
+            reason: 'EXACT_MATCH',
+            expectedNetPayout,
+            detectedAmount: parsedReceipt.detectedAmount,
+            detectedCurrency,
+            detectedFeeAmount: parsedReceipt.detectedFeeAmount ?? null,
+            feeDifference: 0,
+            toleranceApplied,
+            details: `Exact amount match: Receipt amount ($${parsedReceipt.detectedAmount.toFixed(2)}) matches expected net payout ($${expectedNetPayout.toFixed(2)}).`
+        };
+    }
+
+    if (shortfallUnits > 0 && shortfallUnits <= toleranceUnits) {
+        return {
+            decision: 'AUTO_VERIFIED',
+            reason: 'WITHIN_NETWORK_FEE_TOLERANCE',
+            expectedNetPayout,
+            detectedAmount: parsedReceipt.detectedAmount,
+            detectedCurrency,
+            detectedFeeAmount: parsedReceipt.detectedFeeAmount ?? null,
+            feeDifference: signedDiff,
+            toleranceApplied,
+            details: `Auto-verified within network fee tolerance: Expected net payout $${expectedNetPayout.toFixed(2)}, receipt shows $${parsedReceipt.detectedAmount.toFixed(2)} (difference: -$${fromUnits4(shortfallUnits).toFixed(2)}, configured max tolerance: $${toleranceApplied.toFixed(2)}).`
+        };
+    }
+
+    if (shortfallUnits > toleranceUnits) {
+        return {
+            decision: 'PENDING_ADMIN_REVIEW',
+            reason: 'AMOUNT_BELOW_TOLERANCE',
+            expectedNetPayout,
+            detectedAmount: parsedReceipt.detectedAmount,
+            detectedCurrency,
+            detectedFeeAmount: parsedReceipt.detectedFeeAmount ?? null,
+            feeDifference: signedDiff,
+            toleranceApplied,
+            details: `Detected receipt amount ($${parsedReceipt.detectedAmount.toFixed(2)}) is $${fromUnits4(shortfallUnits).toFixed(2)} below expected net payout ($${expectedNetPayout.toFixed(2)}), exceeding the configured $${toleranceApplied.toFixed(2)} network fee tolerance.`
+        };
+    }
+
+    return {
+        decision: 'PENDING_ADMIN_REVIEW',
+        reason: 'AMOUNT_ABOVE_EXPECTED',
+        expectedNetPayout,
+        detectedAmount: parsedReceipt.detectedAmount,
+        detectedCurrency,
+        detectedFeeAmount: parsedReceipt.detectedFeeAmount ?? null,
+        feeDifference: signedDiff,
+        toleranceApplied,
+        details: `Detected receipt amount ($${parsedReceipt.detectedAmount.toFixed(2)}) exceeds expected net payout ($${expectedNetPayout.toFixed(2)}) by +$${fromUnits4(signedDiffUnits).toFixed(2)}. Forwarded for manual admin review.`
+    };
+}
+
 const USDT_CONTRACT_BEP20 = '0x55d398326f99059ff775485246999027b3197955';
 const ERC20_TRANSFER_TOPIC = '0xddf252ad1be2c89b69c2b068fc378daa952ba7f163c4a11628f55a4df523b3ef';
 const BSC_RPC_URLS = [
@@ -572,6 +1130,16 @@ const financialActionLimiter = rateLimit({
     legacyHeaders: false
 });
 
+const receiptUploadLimiter = rateLimit({
+    windowMs: 15 * 60 * 1000,
+    max: 20,
+    message: {
+        error: 'Too many receipt upload attempts. Please wait a few minutes and try again.'
+    },
+    standardHeaders: true,
+    legacyHeaders: false
+});
+
 app.use('/api', apiGeneralLimiter);
 
 async function sendResendEmail({ to, subject, html }) {
@@ -676,6 +1244,13 @@ const systemSettingSchema = new mongoose.Schema({
     forceHotWindowOpen: { type: Boolean, default: false },
     verifiedPromotionalBudget: { type: Number, default: 5000 },
     businessRegistrationNo: { type: String, default: 'LTRIX-GLOBAL-RC-20268841' },
+    receiptSequence: { type: Number, default: 0 },
+
+    withdrawalNetworkFeeToleranceUsd: { type: Number, default: 0.05 },
+    withdrawalToleranceCurrency: { type: String, enum: ['USDT', 'USD'], default: 'USDT' },
+    withdrawalToleranceNetwork: { type: String, enum: ['BEP20', 'TRC20', 'ERC20'], default: 'BEP20' },
+    globalReceiptsDisplayEnabled: { type: Boolean, default: true },
+    globalReceiptsShowOnDesktop: { type: Boolean, default: true },
 
     referralsEnabled: { type: Boolean, default: true },
     referralCommissionPercent: { type: Number, default: 6 },
@@ -785,6 +1360,20 @@ const transactionSchema = new mongoose.Schema({
         enum: ['PENDING', 'PROCESSING', 'COMPLETED', 'REJECTED', 'MANUALLY_CREDITED'],
         default: 'COMPLETED'
     },
+    requiresReceiptUpload: { type: Boolean, default: false, index: true },
+    receiptUploaded: { type: Boolean, default: false, index: true },
+    receiptUploadedAt: { type: Date, default: null },
+    receiptId: { type: mongoose.Schema.Types.ObjectId, ref: 'GlobalWithdrawalReceipt', default: null },
+    receiptFileSha256: { type: String, default: '', index: true },
+    receiptVerificationStatus: {
+        type: String,
+        enum: ['NONE', 'AWAITING_UPLOAD', 'PENDING_ADMIN_REVIEW', 'VERIFIED', 'REJECTED'],
+        default: 'NONE',
+        index: true
+    },
+    receiptRejectionReason: { type: String, default: '' },
+    activeReceiptSubmissionId: { type: mongoose.Schema.Types.ObjectId, ref: 'FailedReceiptLog', default: null },
+    paidAt: { type: Date, default: null },
     creditedByAdmin: { type: String, default: '' },
     adminNote: { type: String, default: '' },
     createdAt: { type: Date, default: Date.now }
@@ -900,6 +1489,95 @@ const vendorSchema = new mongoose.Schema({
     updatedAt: { type: Date, default: Date.now }
 });
 
+const globalWithdrawalReceiptSchema = new mongoose.Schema({
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    username: { type: String, required: true, trim: true },
+    userAccountLabel: { type: String, required: true, trim: true },
+    withdrawalTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction', required: true, unique: true },
+    withdrawalReference: { type: String, required: true, index: true },
+    withdrawalAmount: { type: Number, required: true },
+    withdrawalNetPayout: { type: Number, required: true },
+    payoutTxid: { type: String, default: '' },
+    originalFileName: { type: String, required: true },
+    cloudinaryPublicId: { type: String, required: true, unique: true },
+    cloudinaryResourceType: { type: String, enum: ['image', 'raw'], required: true, default: 'image' },
+    cloudinaryFormat: { type: String, default: '' },
+    cloudinaryUrl: { type: String, default: '' },
+    mimeType: { type: String, required: true },
+    fileSize: { type: Number, required: true },
+    fileSha256: { type: String, required: true, index: true },
+    verificationStatus: {
+        type: String,
+        enum: ['AUTO_VERIFIED', 'ADMIN_VERIFIED'],
+        default: 'AUTO_VERIFIED'
+    },
+    verifiedBy: { type: String, default: 'SYSTEM_AUTO' },
+    verifiedAt: { type: Date, default: Date.now },
+    detectedAmount: { type: Number, default: null },
+    detectedCurrency: { type: String, default: '' },
+    detectedFeeAmount: { type: Number, default: null },
+    feeDifference: { type: Number, default: null },
+    toleranceApplied: { type: Number, default: 0 },
+    sequenceNumber: { type: Number, required: true, default: 0 },
+    uploadedAt: { type: Date, default: Date.now, index: true }
+});
+globalWithdrawalReceiptSchema.index({ uploadedAt: -1, sequenceNumber: -1, _id: -1 });
+
+const failedReceiptLogSchema = new mongoose.Schema({
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', required: true, index: true },
+    username: { type: String, required: true },
+    userEmail: { type: String, default: '' },
+    withdrawalTransactionId: { type: mongoose.Schema.Types.ObjectId, ref: 'Transaction', default: null, index: true },
+    withdrawalReference: { type: String, default: '' },
+    withdrawalAmount: { type: Number, default: 0 },
+    withdrawalNetPayout: { type: Number, default: 0 },
+    expectedPayoutTxid: { type: String, default: '' },
+    submittedReference: { type: String, default: '' },
+    detectedAmount: { type: Number, default: null },
+    detectedCurrency: { type: String, default: '' },
+    detectedFeeAmount: { type: Number, default: null },
+    feeDifference: { type: Number, default: null },
+    toleranceApplied: { type: Number, default: 0 },
+    ocrRawExcerpt: { type: String, default: '' },
+    failureReason: {
+        type: String,
+        enum: [
+            'AMOUNT_BELOW_TOLERANCE',
+            'AMOUNT_ABOVE_EXPECTED',
+            'UNREADABLE_AMOUNT',
+            'CURRENCY_MISMATCH',
+            'TRANSACTION_MISMATCH',
+            'DUPLICATE_RECEIPT_FILE',
+            'DUPLICATE_SUBMISSION',
+            'INVALID_WITHDRAWAL_STATUS',
+            'UNAUTHORIZED_TRANSACTION',
+            'INVALID_FILE',
+            'AUTO_POST_ERROR'
+        ],
+        required: true,
+        index: true
+    },
+    failureDetails: { type: String, required: true },
+    originalFileName: { type: String, default: '' },
+    cloudinaryPublicId: { type: String, default: '' },
+    cloudinaryResourceType: { type: String, enum: ['image', 'raw', ''], default: '' },
+    cloudinaryFormat: { type: String, default: '' },
+    cloudinaryUrl: { type: String, default: '' },
+    mimeType: { type: String, default: '' },
+    fileSize: { type: Number, default: 0 },
+    fileSha256: { type: String, default: '' },
+    reviewStatus: {
+        type: String,
+        enum: ['PENDING_REVIEW', 'RESOLVED_APPROVED', 'REJECTED', 'DISMISSED'],
+        default: 'PENDING_REVIEW',
+        index: true
+    },
+    reviewedBy: { type: String, default: '' },
+    reviewedAt: { type: Date, default: null },
+    adminNote: { type: String, default: '' },
+    createdAt: { type: Date, default: Date.now, index: true }
+});
+
 const User = mongoose.model('User', userSchema);
 const PendingRegistration = mongoose.model('PendingRegistration', pendingRegistrationSchema);
 const PackagePlan = mongoose.model('PackagePlan', packagePlanSchema);
@@ -913,6 +1591,8 @@ const Notification = mongoose.model('Notification', notificationSchema);
 const Ticket = mongoose.model('Ticket', ticketSchema);
 const Coupon = mongoose.model('Coupon', couponSchema);
 const Vendor = mongoose.model('Vendor', vendorSchema);
+const GlobalWithdrawalReceipt = mongoose.model('GlobalWithdrawalReceipt', globalWithdrawalReceiptSchema);
+const FailedReceiptLog = mongoose.model('FailedReceiptLog', failedReceiptLogSchema);
 
 async function logAdminAction(req, { action, targetUserId = null, details }, session = null) {
     try {
@@ -1002,6 +1682,12 @@ async function ensureSystemSettings() {
             forceHotWindowOpen: false,
             verifiedPromotionalBudget: 5000,
             businessRegistrationNo: 'LTRIX-GLOBAL-RC-20268841',
+            receiptSequence: 0,
+            withdrawalNetworkFeeToleranceUsd: 0.05,
+            withdrawalToleranceCurrency: 'USDT',
+            withdrawalToleranceNetwork: 'BEP20',
+            globalReceiptsDisplayEnabled: true,
+            globalReceiptsShowOnDesktop: true,
             referralsEnabled: true,
             referralCommissionPercent: 6,
             weeklyRewardsEnabled: true,
@@ -1061,6 +1747,13 @@ async function ensureSystemSettings() {
             settings.nairaBankAccountName = primaryBank.accountName;
             modified = true;
         }
+
+        if (settings.receiptSequence === undefined) { settings.receiptSequence = 0; modified = true; }
+        if (settings.withdrawalNetworkFeeToleranceUsd === undefined) { settings.withdrawalNetworkFeeToleranceUsd = 0.05; modified = true; }
+        if (!settings.withdrawalToleranceCurrency) { settings.withdrawalToleranceCurrency = 'USDT'; modified = true; }
+        if (!settings.withdrawalToleranceNetwork) { settings.withdrawalToleranceNetwork = 'BEP20'; modified = true; }
+        if (settings.globalReceiptsDisplayEnabled === undefined) { settings.globalReceiptsDisplayEnabled = true; modified = true; }
+        if (settings.globalReceiptsShowOnDesktop === undefined) { settings.globalReceiptsShowOnDesktop = true; modified = true; }
 
         if (settings.referralsEnabled === undefined) { settings.referralsEnabled = true; modified = true; }
         if (settings.referralCommissionPercent === undefined) { settings.referralCommissionPercent = 6; modified = true; }
@@ -1125,7 +1818,7 @@ async function getHotWindowStatus() {
 }
 
 // ==========================================
-// 3. AUTHENTICATION MIDDLEWARE (HttpOnly Cookies + tokenVersion)
+// 3. AUTHENTICATION & RECEIPT LOCK MIDDLEWARE
 // ==========================================
 async function auth(req, res, next) {
     const token = extractAuthToken(req);
@@ -1233,6 +1926,345 @@ function superAdminAuth(req, res, next) {
     }
 }
 
+async function getPendingReceiptInfo(userId) {
+    const query = {
+        userId,
+        type: 'WITHDRAWAL',
+        status: 'COMPLETED',
+        requiresReceiptUpload: true,
+        receiptUploaded: { $ne: true }
+    };
+
+    const [oldestPending, pendingCount] = await Promise.all([
+        Transaction.findOne(query)
+            .sort({ paidAt: 1, createdAt: 1 })
+            .select('_id reference amount fee withdrawalAddress txid paidAt createdAt receiptVerificationStatus receiptRejectionReason activeReceiptSubmissionId'),
+        Transaction.countDocuments(query)
+    ]);
+
+    if (!oldestPending) {
+        return { locked: false, pendingReceiptWithdrawal: null, pendingReceiptCount: 0 };
+    }
+
+    let verificationStatus = oldestPending.receiptVerificationStatus || 'AWAITING_UPLOAD';
+    if (verificationStatus === 'NONE') {
+        verificationStatus = 'AWAITING_UPLOAD';
+    }
+
+    let pendingSubmission = null;
+    if (verificationStatus === 'PENDING_ADMIN_REVIEW') {
+        const subDoc = oldestPending.activeReceiptSubmissionId
+            ? await FailedReceiptLog.findById(oldestPending.activeReceiptSubmissionId)
+                .select('_id originalFileName detectedAmount detectedCurrency feeDifference failureReason failureDetails createdAt reviewStatus')
+            : await FailedReceiptLog.findOne({
+                withdrawalTransactionId: oldestPending._id,
+                reviewStatus: 'PENDING_REVIEW'
+            })
+                .sort({ createdAt: -1 })
+                .select('_id originalFileName detectedAmount detectedCurrency feeDifference failureReason failureDetails createdAt reviewStatus');
+
+        if (subDoc && subDoc.reviewStatus === 'PENDING_REVIEW') {
+            pendingSubmission = {
+                _id: subDoc._id,
+                originalFileName: subDoc.originalFileName || '',
+                detectedAmount: subDoc.detectedAmount,
+                detectedCurrency: subDoc.detectedCurrency || '',
+                feeDifference: subDoc.feeDifference,
+                failureReason: subDoc.failureReason,
+                submittedAt: subDoc.createdAt
+            };
+        } else {
+            verificationStatus = 'AWAITING_UPLOAD';
+        }
+    }
+
+    const netPayout = round2(Number(oldestPending.amount || 0) - Number(oldestPending.fee || 0));
+    return {
+        locked: true,
+        pendingReceiptCount: pendingCount,
+        pendingReceiptWithdrawal: {
+            _id: oldestPending._id,
+            reference: oldestPending.reference,
+            amount: oldestPending.amount,
+            fee: oldestPending.fee,
+            netPayout,
+            withdrawalAddress: oldestPending.withdrawalAddress,
+            payoutTxid: oldestPending.txid || '',
+            paidAt: oldestPending.paidAt || oldestPending.createdAt,
+            createdAt: oldestPending.createdAt,
+            verificationStatus,
+            rejectionReason: oldestPending.receiptRejectionReason || '',
+            pendingSubmission
+        }
+    };
+}
+
+async function requireNoPendingReceipt(req, res, next) {
+    try {
+        const info = await getPendingReceiptInfo(req.userId);
+        if (info.locked) {
+            const status = info.pendingReceiptWithdrawal?.verificationStatus || 'AWAITING_UPLOAD';
+            const errorMsg = status === 'PENDING_ADMIN_REVIEW'
+                ? 'Dashboard locked. Your uploaded withdrawal payment receipt is currently pending administrative review.'
+                : status === 'REJECTED'
+                    ? 'Dashboard locked. Your previous withdrawal payment receipt was rejected. Please upload a valid replacement receipt.'
+                    : 'Dashboard locked. You must upload your withdrawal payment receipt before continuing.';
+
+            return res.status(423).json({
+                error: errorMsg,
+                code: 'RECEIPT_REQUIRED',
+                pendingReceiptWithdrawal: info.pendingReceiptWithdrawal,
+                pendingReceiptCount: info.pendingReceiptCount
+            });
+        }
+        next();
+    } catch (err) {
+        return handleRouteError(res, err, 'RECEIPT_LOCK_CHECK');
+    }
+}
+
+async function authOrAdminForReceipts(req, res, next) {
+    const token = extractAuthToken(req);
+    if (!token) return res.status(401).json({ error: 'Authentication required' });
+    try {
+        const decoded = verifyAuthJwt(token);
+
+        if (decoded.role === 'SUPERADMIN') {
+            if (
+                !process.env.ADMIN_USERNAME ||
+                !process.env.ADMIN_PASSWORD ||
+                !decoded.pwdSig ||
+                !safeCompare(decoded.pwdSig, getSuperAdminPasswordSig())
+            ) {
+                clearAuthCookie(req, res);
+                return res.status(401).json({ error: 'Session expired. Please log in again.' });
+            }
+            req.role = 'SUPERADMIN';
+            req.adminUsername = decoded.adminUsername || process.env.ADMIN_USERNAME;
+            req.isAdminViewer = true;
+            return next();
+        }
+
+        if (!decoded.userId) return res.status(401).json({ error: 'Authentication required' });
+        const user = await User.findById(decoded.userId).select('_id role status tokenVersion username');
+        if (!user || user.status === 'SUSPENDED' || (decoded.tv ?? 0) !== (user.tokenVersion || 0)) {
+            clearAuthCookie(req, res);
+            return res.status(401).json({ error: 'Session expired. Please log in again.' });
+        }
+
+        req.userId = user._id;
+        req.role = user.role;
+        req.isAdminViewer = user.role === 'ADMIN' || user.role === 'SUPERADMIN';
+
+        if (!req.isAdminViewer) {
+            const info = await getPendingReceiptInfo(user._id);
+            if (info.locked) {
+                return res.status(423).json({
+                    error: 'Dashboard locked. Your withdrawal payment receipt must be verified first.',
+                    code: 'RECEIPT_REQUIRED'
+                });
+            }
+        }
+        next();
+    } catch (_) {
+        clearAuthCookie(req, res);
+        return res.status(401).json({ error: 'Invalid or expired token' });
+    }
+}
+
+async function getLatestGlobalReceipts() {
+    const docs = await GlobalWithdrawalReceipt.find()
+        .sort({ uploadedAt: -1, sequenceNumber: -1, _id: -1 })
+        .limit(GLOBAL_RECEIPT_LIMIT)
+        .select('_id username userAccountLabel withdrawalReference withdrawalAmount withdrawalNetPayout payoutTxid originalFileName mimeType fileSize verificationStatus verifiedBy verifiedAt detectedAmount detectedCurrency detectedFeeAmount feeDifference toleranceApplied uploadedAt');
+
+    return docs.map(r => ({
+        _id: r._id,
+        username: r.username,
+        userAccountLabel: r.userAccountLabel,
+        withdrawalReference: r.withdrawalReference,
+        withdrawalAmount: r.withdrawalAmount,
+        withdrawalNetPayout: r.withdrawalNetPayout,
+        payoutTxid: r.payoutTxid,
+        originalFileName: r.originalFileName,
+        mimeType: r.mimeType,
+        fileSize: r.fileSize,
+        verificationStatus: r.verificationStatus || 'AUTO_VERIFIED',
+        verifiedBy: r.verifiedBy || 'SYSTEM_AUTO',
+        verifiedAt: r.verifiedAt || r.uploadedAt,
+        detectedAmount: r.detectedAmount,
+        detectedCurrency: r.detectedCurrency || '',
+        detectedFeeAmount: r.detectedFeeAmount,
+        feeDifference: r.feeDifference,
+        toleranceApplied: r.toleranceApplied ?? 0,
+        isPdf: r.mimeType === 'application/pdf',
+        fileUrl: `/api/receipts/${r._id}/file`,
+        uploadedAt: r.uploadedAt
+    }));
+}
+
+async function commitGlobalReceiptAndCleanup({
+    user,
+    withdrawalId,
+    fileMeta,
+    cloudAsset,
+    verificationStatus = 'AUTO_VERIFIED',
+    verifiedBy = 'SYSTEM_AUTO',
+    detectedAmount = null,
+    detectedCurrency = '',
+    detectedFeeAmount = null,
+    feeDifference = null,
+    toleranceApplied = 0,
+    allowPendingAdminReview = false
+}) {
+    const uploadedAt = new Date();
+    let assetsToDeleteAfterCommit = [];
+
+    const allowedStatuses = allowPendingAdminReview
+        ? ['NONE', 'AWAITING_UPLOAD', 'PENDING_ADMIN_REVIEW', 'REJECTED']
+        : ['NONE', 'AWAITING_UPLOAD', 'REJECTED'];
+
+    const txResult = await withGlobalReceiptLock(async () => {
+        return await runWithTransaction(async (session) => {
+            const seqDoc = await SystemSetting.findOneAndUpdate(
+                { key: 'GLOBAL_CONFIG' },
+                { $inc: { receiptSequence: 1 } },
+                withSession(session, { new: true, upsert: true })
+            );
+            const sequenceNumber = Number(seqDoc.receiptSequence || 1);
+
+            const claimedWithdrawal = await Transaction.findOneAndUpdate(
+                {
+                    _id: withdrawalId,
+                    userId: user._id,
+                    type: 'WITHDRAWAL',
+                    status: 'COMPLETED',
+                    requiresReceiptUpload: true,
+                    receiptUploaded: { $ne: true },
+                    $or: [
+                        { receiptVerificationStatus: { $in: allowedStatuses } },
+                        { receiptVerificationStatus: { $exists: false } }
+                    ]
+                },
+                {
+                    $set: {
+                        receiptUploaded: true,
+                        receiptUploadedAt: uploadedAt,
+                        receiptFileSha256: fileMeta.fileSha256,
+                        receiptVerificationStatus: 'VERIFIED',
+                        receiptRejectionReason: '',
+                        activeReceiptSubmissionId: null
+                    }
+                },
+                withSession(session, { new: true })
+            );
+
+            if (!claimedWithdrawal) {
+                throw new HttpError(409, 'This withdrawal is either not eligible, already pending admin review, or already receipt-verified.');
+            }
+
+            const netPayout = round2(Number(claimedWithdrawal.amount || 0) - Number(claimedWithdrawal.fee || 0));
+
+            let createdReceipt;
+            try {
+                createdReceipt = await createDoc(
+                    GlobalWithdrawalReceipt,
+                    {
+                        userId: user._id,
+                        username: user.username,
+                        userAccountLabel: maskAccountLabel(user.username, user.email),
+                        withdrawalTransactionId: claimedWithdrawal._id,
+                        withdrawalReference: claimedWithdrawal.reference || String(claimedWithdrawal._id),
+                        withdrawalAmount: round2(claimedWithdrawal.amount),
+                        withdrawalNetPayout: netPayout,
+                        payoutTxid: claimedWithdrawal.txid || '',
+                        originalFileName: fileMeta.safeOriginalName,
+                        cloudinaryPublicId: cloudAsset.publicId,
+                        cloudinaryResourceType: cloudAsset.resourceType,
+                        cloudinaryFormat: cloudAsset.format,
+                        cloudinaryUrl: cloudAsset.secureUrl,
+                        mimeType: fileMeta.detectedMime,
+                        fileSize: fileMeta.fileSize,
+                        fileSha256: fileMeta.fileSha256,
+                        verificationStatus,
+                        verifiedBy,
+                        verifiedAt: uploadedAt,
+                        detectedAmount,
+                        detectedCurrency,
+                        detectedFeeAmount,
+                        feeDifference,
+                        toleranceApplied,
+                        sequenceNumber,
+                        uploadedAt
+                    },
+                    session
+                );
+            } catch (createErr) {
+                if (!session) {
+                    await Transaction.findByIdAndUpdate(claimedWithdrawal._id, {
+                        $set: {
+                            receiptUploaded: false,
+                            receiptUploadedAt: null,
+                            receiptFileSha256: '',
+                            receiptVerificationStatus: allowPendingAdminReview ? 'PENDING_ADMIN_REVIEW' : 'AWAITING_UPLOAD'
+                        }
+                    });
+                }
+                if (createErr && createErr.code === 11000) {
+                    throw new HttpError(409, 'A verified payment receipt has already been recorded for this withdrawal transaction.');
+                }
+                throw createErr;
+            }
+
+            await Transaction.findByIdAndUpdate(
+                claimedWithdrawal._id,
+                { $set: { receiptId: createdReceipt._id } },
+                withSession(session)
+            );
+
+            const allGlobalReceipts = await GlobalWithdrawalReceipt.find()
+                .sort({ uploadedAt: -1, sequenceNumber: -1, _id: -1 })
+                .select('_id cloudinaryPublicId cloudinaryResourceType')
+                .session(session);
+
+            const excessReceipts = allGlobalReceipts.slice(GLOBAL_RECEIPT_LIMIT);
+            if (excessReceipts.length > 0) {
+                const excessIds = excessReceipts.map(r => r._id);
+                await GlobalWithdrawalReceipt.deleteMany(
+                    { _id: { $in: excessIds } },
+                    withSession(session)
+                );
+                assetsToDeleteAfterCommit = excessReceipts
+                    .filter(r => r.cloudinaryPublicId)
+                    .map(r => ({
+                        publicId: r.cloudinaryPublicId,
+                        resourceType: r.cloudinaryResourceType || 'image'
+                    }));
+            }
+
+            await createDoc(
+                Notification,
+                {
+                    userId: user._id,
+                    title: '✅ Withdrawal Payment Receipt Verified',
+                    message: verificationStatus === 'ADMIN_VERIFIED'
+                        ? `Your payment receipt for withdrawal ${claimedWithdrawal.reference} (Net: $${netPayout.toFixed(2)} USDT) was approved by Admin and published to the Global Payment Receipt History. Your dashboard is now unlocked.`
+                        : `Your payment receipt for withdrawal ${claimedWithdrawal.reference} (Net: $${netPayout.toFixed(2)} USDT) was automatically verified and published to the Global Payment Receipt History.`
+                },
+                session
+            );
+
+            return { createdReceipt, claimedWithdrawal };
+        });
+    });
+
+    for (const oldAsset of assetsToDeleteAfterCommit) {
+        await deleteFromCloudinary(oldAsset.publicId, oldAsset.resourceType);
+    }
+
+    return txResult;
+}
+
 // ==========================================
 // 4. UNIFIED AUTH & MEMBER API ROUTES
 // ==========================================
@@ -1274,10 +2306,12 @@ app.get('/api/auth/session', async (req, res) => {
             return res.json({ authenticated: false });
         }
 
+        const pendingInfo = await getPendingReceiptInfo(user._id);
         return res.json({
             authenticated: true,
             role: user.role,
-            username: user.username
+            username: user.username,
+            requiresReceiptUpload: pendingInfo.locked
         });
     } catch (_) {
         clearAuthCookie(req, res);
@@ -1730,6 +2764,20 @@ app.get('/api/dashboard', auth, async (req, res) => {
         const user = await User.findById(req.userId).select('-passwordHash -resetPasswordOtpHash -resetPasswordExpires -resetPasswordAttempts');
         if (!user) return res.status(404).json({ error: 'User not found' });
 
+        const pendingReceiptInfo = await getPendingReceiptInfo(req.userId);
+        if (pendingReceiptInfo.locked) {
+            return res.json({
+                dashboardLocked: true,
+                pendingReceiptWithdrawal: pendingReceiptInfo.pendingReceiptWithdrawal,
+                pendingReceiptCount: pendingReceiptInfo.pendingReceiptCount,
+                user: {
+                    _id: user._id,
+                    username: user.username,
+                    role: user.role
+                }
+            });
+        }
+
         const settings = await ensureSystemSettings();
         const standardPlans = await PackagePlan.find({ category: 'STANDARD' }).sort({ price: 1 });
         const hotPlans = await PackagePlan.find({ category: 'HOT' }).sort({ price: 1 });
@@ -1748,6 +2796,10 @@ app.get('/api/dashboard', auth, async (req, res) => {
         const activeVendors = await Vendor.find({ isActive: true })
             .sort({ createdAt: 1 })
             .select('_id name telegramLink');
+
+        const globalReceiptsDisplayEnabled = settings.globalReceiptsDisplayEnabled !== false;
+        const globalReceiptsShowOnDesktop = settings.globalReceiptsShowOnDesktop !== false;
+        const globalReceipts = globalReceiptsDisplayEnabled ? await getLatestGlobalReceipts() : [];
 
         const pendingUsdtDeposit = await Transaction.findOne({
             userId: req.userId,
@@ -1825,6 +2877,12 @@ app.get('/api/dashboard', auth, async (req, res) => {
         const primaryBank = (settings.nairaBankAccounts || []).find(b => b.isActive) || (settings.nairaBankAccounts || [])[0] || {};
 
         res.json({
+            dashboardLocked: false,
+            globalReceipts,
+            receiptDisplaySettings: {
+                enabled: globalReceiptsDisplayEnabled,
+                showOnDesktop: globalReceiptsShowOnDesktop
+            },
             user,
             pendingIncome,
             withdrawalLimit: {
@@ -1906,7 +2964,7 @@ app.get('/api/dashboard', auth, async (req, res) => {
 // 5. USDT BEP20 UNIQUE 3-DECIMAL DEPOSIT, NGN BANK & COUPON DEPOSIT
 // ==========================================================
 
-app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (req, res) => {
+app.post('/api/wallet/usdt-deposit-request', auth, requireNoPendingReceipt, usdtRequestLimiter, async (req, res) => {
     try {
         const rawAmount = Number(req.body.amount);
         if (!Number.isFinite(rawAmount)) {
@@ -2039,7 +3097,7 @@ app.post('/api/wallet/usdt-deposit-request', auth, usdtRequestLimiter, async (re
     }
 });
 
-app.post('/api/wallet/usdt-deposit-request/cancel', auth, usdtCancelLimiter, async (req, res) => {
+app.post('/api/wallet/usdt-deposit-request/cancel', auth, requireNoPendingReceipt, usdtCancelLimiter, async (req, res) => {
     try {
         await Transaction.updateMany(
             { userId: req.userId, type: 'DEPOSIT', isUsdtDeposit: true, status: 'PENDING' },
@@ -2051,7 +3109,7 @@ app.post('/api/wallet/usdt-deposit-request/cancel', auth, usdtCancelLimiter, asy
     }
 });
 
-app.post('/api/wallet/deposit-usdt', auth, usdtVerifyLimiter, async (req, res) => {
+app.post('/api/wallet/deposit-usdt', auth, requireNoPendingReceipt, usdtVerifyLimiter, async (req, res) => {
     try {
         const { txid } = req.body;
 
@@ -2165,7 +3223,7 @@ app.post('/api/wallet/deposit-usdt', auth, usdtVerifyLimiter, async (req, res) =
     }
 });
 
-app.post('/api/wallet/naira-deposit-request', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/wallet/naira-deposit-request', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const usdAmount = round2(Number(req.body.usdAmount));
         if (!isFinite(usdAmount) || usdAmount < 5) {
@@ -2236,7 +3294,7 @@ app.post('/api/wallet/naira-deposit-request', auth, financialActionLimiter, asyn
     }
 });
 
-app.post('/api/wallet/naira-deposit-confirm', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/wallet/naira-deposit-confirm', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const { senderInfo } = req.body;
         const tx = await Transaction.findOne({
@@ -2272,7 +3330,7 @@ app.post('/api/wallet/naira-deposit-confirm', auth, financialActionLimiter, asyn
     }
 });
 
-app.post('/api/wallet/naira-deposit-cancel', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/wallet/naira-deposit-cancel', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         await Transaction.updateMany(
             { userId: req.userId, type: 'DEPOSIT', isNairaDeposit: true, status: 'PENDING' },
@@ -2284,7 +3342,7 @@ app.post('/api/wallet/naira-deposit-cancel', auth, financialActionLimiter, async
     }
 });
 
-app.post('/api/wallet/redeem-coupon', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/wallet/redeem-coupon', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const rawCode = String(req.body.code || '').trim().toUpperCase();
         if (!rawCode || rawCode.length < 4 || rawCode.length > 64) {
@@ -2403,7 +3461,7 @@ app.post('/api/wallet/redeem-coupon', auth, financialActionLimiter, async (req, 
 // 6. USDT-ONLY WITHDRAWALS, REWARDS, NOTIFICATIONS & PACKAGES
 // ==========================================================
 
-app.put('/api/wallet/withdrawal-address', auth, financialActionLimiter, async (req, res) => {
+app.put('/api/wallet/withdrawal-address', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const address = String(req.body.usdtWithdrawalAddress || '').trim();
         if (!isValidBep20Address(address)) {
@@ -2427,7 +3485,7 @@ app.put('/api/wallet/withdrawal-address', auth, financialActionLimiter, async (r
     }
 });
 
-app.post('/api/wallet/withdraw', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/wallet/withdraw', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const amount = round2(Number(req.body.amount));
         if (!isFinite(amount) || amount < 5) {
@@ -2539,7 +3597,7 @@ app.post('/api/wallet/withdraw', auth, financialActionLimiter, async (req, res) 
     }
 });
 
-app.post('/api/rewards/claim-weekly', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/rewards/claim-weekly', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const { tier } = req.body;
         const settings = await ensureSystemSettings();
@@ -2667,7 +3725,7 @@ app.post('/api/rewards/claim-weekly', auth, financialActionLimiter, async (req, 
     }
 });
 
-app.post('/api/notifications/read-all', auth, async (req, res) => {
+app.post('/api/notifications/read-all', auth, requireNoPendingReceipt, async (req, res) => {
     try {
         await Notification.updateMany({ userId: req.userId, isRead: false }, { $set: { isRead: true } });
         res.json({ message: 'All notifications marked as read' });
@@ -2676,7 +3734,7 @@ app.post('/api/notifications/read-all', auth, async (req, res) => {
     }
 });
 
-app.patch('/api/notifications/:id/read', auth, async (req, res) => {
+app.patch('/api/notifications/:id/read', auth, requireNoPendingReceipt, async (req, res) => {
     try {
         if (!isValidObjectId(req.params.id)) {
             return res.status(400).json({ error: 'Invalid notification ID' });
@@ -2688,7 +3746,7 @@ app.patch('/api/notifications/:id/read', auth, async (req, res) => {
     }
 });
 
-app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/packages/purchase', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const { planId } = req.body;
         if (!isValidObjectId(planId)) {
@@ -2905,7 +3963,7 @@ app.post('/api/packages/purchase', auth, financialActionLimiter, async (req, res
     }
 });
 
-app.post('/api/support/ticket', auth, financialActionLimiter, async (req, res) => {
+app.post('/api/support/ticket', auth, requireNoPendingReceipt, financialActionLimiter, async (req, res) => {
     try {
         const category = String(req.body.category || 'GENERAL').trim().slice(0, 30);
         const subject = String(req.body.subject || '').trim().slice(0, 160);
@@ -2976,6 +4034,12 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             .limit(100);
 
         const vendors = await Vendor.find().sort({ createdAt: -1 });
+        const globalReceipts = await getLatestGlobalReceipts();
+        const failedReceipts = await FailedReceiptLog.find()
+            .populate('userId', 'username email')
+            .populate('withdrawalTransactionId', 'reference amount fee txid status receiptUploaded receiptVerificationStatus')
+            .sort({ createdAt: -1 })
+            .limit(100);
 
         res.json({
             settings,
@@ -2989,10 +4053,68 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             adminAuditLogs,
             tickets,
             coupons,
-            vendors
+            vendors,
+            globalReceipts,
+            failedReceipts
         });
     } catch (err) {
         return handleRouteError(res, err, 'ADMIN_OVERVIEW');
+    }
+});
+
+app.put('/api/admin/receipt-verification-settings', adminAuth, async (req, res) => {
+    try {
+        const currentSettings = await ensureSystemSettings();
+        const rawTolerance = Number(req.body.withdrawalNetworkFeeToleranceUsd);
+        if (!Number.isFinite(rawTolerance) || rawTolerance < 0 || rawTolerance > 5) {
+            return res.status(400).json({
+                error: 'Maximum Acceptable Network Fee Tolerance must be between $0.00 and $5.00.'
+            });
+        }
+
+        const cleanTolerance = round2(rawTolerance);
+        const rawCurrency = String(req.body.withdrawalToleranceCurrency || 'USDT').toUpperCase();
+        const rawNetwork = String(req.body.withdrawalToleranceNetwork || 'BEP20').toUpperCase();
+
+        if (!['USDT', 'USD'].includes(rawCurrency)) {
+            return res.status(400).json({ error: 'Tolerance currency must be USDT or USD.' });
+        }
+        if (!['BEP20', 'TRC20', 'ERC20'].includes(rawNetwork)) {
+            return res.status(400).json({ error: 'Tolerance network must be BEP20, TRC20, or ERC20.' });
+        }
+
+        const globalReceiptsDisplayEnabled = req.body.globalReceiptsDisplayEnabled !== undefined
+            ? Boolean(req.body.globalReceiptsDisplayEnabled)
+            : (currentSettings.globalReceiptsDisplayEnabled !== false);
+        const globalReceiptsShowOnDesktop = req.body.globalReceiptsShowOnDesktop !== undefined
+            ? Boolean(req.body.globalReceiptsShowOnDesktop)
+            : (currentSettings.globalReceiptsShowOnDesktop !== false);
+
+        const updated = await SystemSetting.findOneAndUpdate(
+            { key: 'GLOBAL_CONFIG' },
+            {
+                $set: {
+                    withdrawalNetworkFeeToleranceUsd: cleanTolerance,
+                    withdrawalToleranceCurrency: rawCurrency,
+                    withdrawalToleranceNetwork: rawNetwork,
+                    globalReceiptsDisplayEnabled,
+                    globalReceiptsShowOnDesktop
+                }
+            },
+            { new: true, upsert: true }
+        );
+
+        await logAdminAction(req, {
+            action: 'RECEIPT_SETTINGS_UPDATE',
+            details: `Tolerance=$${cleanTolerance.toFixed(2)} (${rawCurrency}/${rawNetwork}), UserDashboardDisplay=${globalReceiptsDisplayEnabled}, LaptopDesktopView=${globalReceiptsShowOnDesktop}`
+        });
+
+        res.json({
+            message: `Receipt settings saved! Tolerance: $${cleanTolerance.toFixed(2)} | User Display: ${globalReceiptsDisplayEnabled ? (globalReceiptsShowOnDesktop ? 'All Devices' : 'Mobile Only') : 'OFF'}.`,
+            settings: updated
+        });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_RECEIPT_TOLERANCE_SETTINGS');
     }
 });
 
@@ -3647,8 +4769,16 @@ app.post('/api/admin/withdrawals/:id/decision', adminAuth, async (req, res) => {
             status: decision === 'APPROVE' ? 'COMPLETED' : 'REJECTED',
             creditedByAdmin: req.adminUsername
         };
-        if (decision === 'APPROVE' && cleanPayoutTxid) {
-            updateData.txid = cleanPayoutTxid;
+        if (decision === 'APPROVE') {
+            updateData.requiresReceiptUpload = true;
+            updateData.receiptUploaded = false;
+            updateData.receiptVerificationStatus = 'AWAITING_UPLOAD';
+            updateData.receiptRejectionReason = '';
+            updateData.activeReceiptSubmissionId = null;
+            updateData.paidAt = new Date();
+            if (cleanPayoutTxid) {
+                updateData.txid = cleanPayoutTxid;
+            }
         }
 
         const message = await runWithTransaction(async (session) => {
@@ -3690,7 +4820,7 @@ app.post('/api/admin/withdrawals/:id/decision', adminAuth, async (req, res) => {
                         {
                             userId: user._id,
                             title: 'USDT (BEP20) Withdrawal Approved & Sent!',
-                            message: `Your withdrawal of ${netPayout.toFixed(2)} USDT (after 5% fee) has been sent to your BEP20 wallet (${targetAddr}).`
+                            message: `Your withdrawal of ${netPayout.toFixed(2)} USDT (after 5% fee) has been sent to your BEP20 wallet (${targetAddr}). Please upload your payment receipt on your next dashboard login to continue.`
                         },
                         session
                     );
@@ -3701,12 +4831,12 @@ app.post('/api/admin/withdrawals/:id/decision', adminAuth, async (req, res) => {
                     {
                         action: 'WITHDRAWAL_APPROVE',
                         targetUserId: tx.userId,
-                        details: `Approved withdrawal ${tx.reference} (${netPayout.toFixed(2)} USDT net to ${targetAddr})${cleanPayoutTxid ? `, TXID: ${cleanPayoutTxid}` : ''}`
+                        details: `Approved withdrawal ${tx.reference} (${netPayout.toFixed(2)} USDT net to ${targetAddr})${cleanPayoutTxid ? `, TXID: ${cleanPayoutTxid}` : ''}. Mandatory receipt upload flagged.`
                     },
                     session
                 );
 
-                return `USDT (BEP20) Withdrawal of ${netPayout.toFixed(2)} USDT marked as COMPLETED!`;
+                return `USDT (BEP20) Withdrawal of ${netPayout.toFixed(2)} USDT marked as COMPLETED! User will be required to upload their payment receipt before accessing the dashboard.`;
             } else {
                 const user = await User.findByIdAndUpdate(
                     tx.userId,
@@ -4060,6 +5190,799 @@ app.delete('/api/admin/vendors/:id', adminAuth, async (req, res) => {
         res.json({ message: `Vendor "${vendor.name}" deleted.` });
     } catch (err) {
         return handleRouteError(res, err, 'ADMIN_VENDOR_DELETE');
+    }
+});
+
+// ==========================================================
+// 7B. MANDATORY WITHDRAWAL RECEIPT UPLOAD, OCR AMOUNT VERIFICATION & GLOBAL HISTORY
+// ==========================================================
+
+app.get('/api/receipts/pending', auth, async (req, res) => {
+    try {
+        const info = await getPendingReceiptInfo(req.userId);
+        res.json(info);
+    } catch (err) {
+        return handleRouteError(res, err, 'RECEIPTS_PENDING');
+    }
+});
+
+app.post('/api/receipts/upload', auth, receiptUploadLimiter, (req, res) => {
+    receiptUploadMiddleware.single('receipt')(req, res, async (multerErr) => {
+        try {
+            if (req.body && typeof req.body === 'object') sanitizeObject(req.body);
+
+            const user = await User.findById(req.userId).select('_id username email');
+            if (!user) return res.status(404).json({ error: 'User not found.' });
+
+            const settings = await ensureSystemSettings();
+            const rawWithdrawalId = String(req.body?.withdrawalId || '').trim();
+            const claimedReference = String(req.body?.claimedReference || '').trim().slice(0, 120);
+
+            const logFailedOrPendingReceipt = async ({
+                withdrawal = null,
+                failureReason,
+                failureDetails,
+                reviewStatus = 'PENDING_REVIEW',
+                fileMeta = null,
+                quarantineBuffer = null,
+                submittedRef = claimedReference,
+                detectedAmount = null,
+                detectedCurrency = '',
+                detectedFeeAmount = null,
+                feeDifference = null,
+                toleranceApplied = round2(Number(settings.withdrawalNetworkFeeToleranceUsd ?? 0.05)),
+                ocrRawExcerpt = ''
+            }) => {
+                let quarantinedAsset = null;
+                if (quarantineBuffer && fileMeta && fileMeta.valid) {
+                    try {
+                        quarantinedAsset = await uploadBufferToCloudinary(
+                            quarantineBuffer,
+                            CLOUDINARY_FAILED_FOLDER,
+                            fileMeta
+                        );
+                    } catch (qErr) {
+                        console.error('[FAILED_RECEIPT_CLOUDINARY] Quarantine upload error:', qErr.message || qErr);
+                    }
+                }
+
+                try {
+                    const createdLog = await FailedReceiptLog.create({
+                        userId: user._id,
+                        username: user.username,
+                        userEmail: user.email || '',
+                        withdrawalTransactionId: withdrawal ? withdrawal._id : null,
+                        withdrawalReference: withdrawal ? (withdrawal.reference || '') : '',
+                        withdrawalAmount: withdrawal ? round2(withdrawal.amount) : 0,
+                        withdrawalNetPayout: withdrawal ? round2(Number(withdrawal.amount || 0) - Number(withdrawal.fee || 0)) : 0,
+                        expectedPayoutTxid: withdrawal ? (withdrawal.txid || '') : '',
+                        submittedReference: submittedRef || '',
+                        detectedAmount,
+                        detectedCurrency: String(detectedCurrency || ''),
+                        detectedFeeAmount,
+                        feeDifference,
+                        toleranceApplied,
+                        ocrRawExcerpt: String(ocrRawExcerpt || '').slice(0, 600),
+                        failureReason,
+                        failureDetails: String(failureDetails).slice(0, 1000),
+                        originalFileName: fileMeta ? fileMeta.safeOriginalName : (req.file?.originalname || '').slice(0, 140),
+                        cloudinaryPublicId: quarantinedAsset ? quarantinedAsset.publicId : '',
+                        cloudinaryResourceType: quarantinedAsset ? quarantinedAsset.resourceType : '',
+                        cloudinaryFormat: quarantinedAsset ? quarantinedAsset.format : '',
+                        cloudinaryUrl: quarantinedAsset ? quarantinedAsset.secureUrl : '',
+                        mimeType: fileMeta ? fileMeta.detectedMime : (req.file?.mimetype || ''),
+                        fileSize: fileMeta ? fileMeta.fileSize : (req.file?.size || 0),
+                        fileSha256: fileMeta ? fileMeta.fileSha256 : '',
+                        reviewStatus
+                    });
+                    return { createdLog, quarantinedAsset };
+                } catch (logErr) {
+                    if (quarantinedAsset && quarantinedAsset.publicId) {
+                        await deleteFromCloudinary(quarantinedAsset.publicId, quarantinedAsset.resourceType);
+                    }
+                    console.error('[FAILED_RECEIPT_LOG] DB insert error:', logErr.message);
+                    return { createdLog: null, quarantinedAsset: null };
+                }
+            };
+
+            // 1. Handle Multer file-size / multipart errors
+            if (multerErr) {
+                const msg = multerErr.code === 'LIMIT_FILE_SIZE'
+                    ? 'Uploaded file exceeds the 5 MB size limit.'
+                    : `Upload failed: ${multerErr.message}`;
+                const targetWdr = isValidObjectId(rawWithdrawalId) ? await Transaction.findById(rawWithdrawalId).catch(() => null) : null;
+                await logFailedOrPendingReceipt({
+                    withdrawal: targetWdr,
+                    failureReason: 'INVALID_FILE',
+                    failureDetails: msg,
+                    reviewStatus: 'REJECTED'
+                });
+                return res.status(400).json({ error: msg });
+            }
+
+            // 2. Validate file magic bytes, MIME, extension, and size
+            const fileMeta = validateUploadedReceiptFile(req.file);
+
+            // 3. Validate withdrawal existence, ownership & eligibility
+            if (!isValidObjectId(rawWithdrawalId)) {
+                await logFailedOrPendingReceipt({
+                    failureReason: 'TRANSACTION_MISMATCH',
+                    failureDetails: 'Missing or invalid withdrawal transaction ID in upload request.',
+                    reviewStatus: 'REJECTED'
+                });
+                return res.status(400).json({ error: 'Invalid withdrawal transaction reference.' });
+            }
+
+            const withdrawal = await Transaction.findById(rawWithdrawalId);
+            if (!withdrawal || withdrawal.type !== 'WITHDRAWAL') {
+                await logFailedOrPendingReceipt({
+                    failureReason: 'TRANSACTION_MISMATCH',
+                    failureDetails: `Withdrawal transaction ID "${rawWithdrawalId}" does not exist.`,
+                    reviewStatus: 'REJECTED'
+                });
+                return res.status(404).json({ error: 'Withdrawal transaction not found.' });
+            }
+
+            if (String(withdrawal.userId) !== String(req.userId)) {
+                await logFailedOrPendingReceipt({
+                    withdrawal,
+                    failureReason: 'UNAUTHORIZED_TRANSACTION',
+                    failureDetails: `User ${user.username} attempted to upload a receipt for another user's withdrawal (${withdrawal.reference}).`,
+                    reviewStatus: 'REJECTED'
+                });
+                return res.status(403).json({ error: 'You cannot submit a receipt for another user\'s withdrawal transaction.' });
+            }
+
+            if (withdrawal.status !== 'COMPLETED' || !withdrawal.requiresReceiptUpload) {
+                await logFailedOrPendingReceipt({
+                    withdrawal,
+                    failureReason: 'INVALID_WITHDRAWAL_STATUS',
+                    failureDetails: `Withdrawal ${withdrawal.reference} has status "${withdrawal.status}" and is not marked as paid/requiring receipt upload.`,
+                    reviewStatus: 'REJECTED'
+                });
+                return res.status(400).json({ error: 'Receipts can only be uploaded for withdrawals marked as successfully paid.' });
+            }
+
+            if (withdrawal.receiptUploaded || withdrawal.receiptVerificationStatus === 'VERIFIED') {
+                await logFailedOrPendingReceipt({
+                    withdrawal,
+                    failureReason: 'DUPLICATE_SUBMISSION',
+                    failureDetails: `Duplicate receipt submission attempted for already-verified withdrawal ${withdrawal.reference}.`,
+                    reviewStatus: 'REJECTED'
+                });
+                return res.status(409).json({ error: 'A verified payment receipt has already been confirmed for this withdrawal transaction.' });
+            }
+
+            if (withdrawal.receiptVerificationStatus === 'PENDING_ADMIN_REVIEW') {
+                const activePending = withdrawal.activeReceiptSubmissionId
+                    ? await FailedReceiptLog.findById(withdrawal.activeReceiptSubmissionId).select('reviewStatus')
+                    : await FailedReceiptLog.findOne({ withdrawalTransactionId: withdrawal._id, reviewStatus: 'PENDING_REVIEW' }).select('reviewStatus');
+
+                if (activePending && activePending.reviewStatus === 'PENDING_REVIEW') {
+                    return res.status(409).json({
+                        error: 'A payment receipt for this withdrawal has already been submitted and is currently pending administrative review.'
+                    });
+                }
+            }
+
+            if (!fileMeta.valid) {
+                await logFailedOrPendingReceipt({
+                    withdrawal,
+                    failureReason: 'INVALID_FILE',
+                    failureDetails: fileMeta.error,
+                    reviewStatus: 'REJECTED'
+                });
+                return res.status(400).json({ error: fileMeta.error });
+            }
+
+            // 4. Prevent reusing the exact same receipt file from another withdrawal
+            const reusedTx = await Transaction.findOne({
+                receiptFileSha256: fileMeta.fileSha256,
+                _id: { $ne: withdrawal._id }
+            }).select('reference');
+
+            if (reusedTx) {
+                await logFailedOrPendingReceipt({
+                    withdrawal,
+                    failureReason: 'DUPLICATE_RECEIPT_FILE',
+                    failureDetails: `Uploaded receipt SHA-256 matches a verified receipt already submitted for withdrawal ${reusedTx.reference}.`,
+                    reviewStatus: 'REJECTED',
+                    fileMeta
+                });
+                return res.status(400).json({
+                    error: 'This receipt file was already used for another withdrawal transaction. Please upload the payment receipt for this specific payout.'
+                });
+            }
+
+            // 5. Extract receipt text (OCR for images, text layer for PDFs) and parse amount
+            const extracted = await extractTextFromReceipt(req.file.buffer, fileMeta.detectedMime);
+            const parsedReceipt = parseReceiptAmountsFromText(extracted.text);
+
+            // Helper to atomically route a receipt into Pending Admin Review without unlocking the dashboard
+            const routeToPendingAdminReview = async ({
+                failureReason,
+                failureDetails,
+                submittedRef = claimedReference,
+                detectedAmount = parsedReceipt.detectedAmount,
+                detectedCurrency = parsedReceipt.detectedCurrency,
+                detectedFeeAmount = parsedReceipt.detectedFeeAmount,
+                feeDifference = null,
+                toleranceApplied = round2(Number(settings.withdrawalNetworkFeeToleranceUsd ?? 0.05))
+            }) => {
+                const claimLock = await Transaction.findOneAndUpdate(
+                    {
+                        _id: withdrawal._id,
+                        userId: user._id,
+                        receiptUploaded: { $ne: true },
+                        $or: [
+                            { receiptVerificationStatus: { $in: ['NONE', 'AWAITING_UPLOAD', 'REJECTED'] } },
+                            { receiptVerificationStatus: { $exists: false } }
+                        ]
+                    },
+                    {
+                        $set: {
+                            receiptVerificationStatus: 'PENDING_ADMIN_REVIEW',
+                            receiptRejectionReason: ''
+                        }
+                    },
+                    { new: true }
+                );
+
+                if (!claimLock) {
+                    return res.status(409).json({
+                        error: 'A receipt submission for this withdrawal is already pending review or has already been verified.'
+                    });
+                }
+
+                const { createdLog } = await logFailedOrPendingReceipt({
+                    withdrawal,
+                    failureReason,
+                    failureDetails,
+                    reviewStatus: 'PENDING_REVIEW',
+                    fileMeta,
+                    quarantineBuffer: req.file.buffer,
+                    submittedRef,
+                    detectedAmount,
+                    detectedCurrency,
+                    detectedFeeAmount,
+                    feeDifference,
+                    toleranceApplied,
+                    ocrRawExcerpt: parsedReceipt.ocrRawExcerpt
+                });
+
+                if (!createdLog) {
+                    await Transaction.findByIdAndUpdate(withdrawal._id, {
+                        $set: { receiptVerificationStatus: 'AWAITING_UPLOAD' }
+                    });
+                    return res.status(500).json({
+                        error: 'Unable to store your receipt for administrative review right now. Please try again.'
+                    });
+                }
+
+                await Transaction.findByIdAndUpdate(withdrawal._id, {
+                    $set: {
+                        receiptVerificationStatus: 'PENDING_ADMIN_REVIEW',
+                        activeReceiptSubmissionId: createdLog._id
+                    }
+                });
+
+                await Notification.create({
+                    userId: user._id,
+                    title: '⏳ Withdrawal Receipt Submitted for Admin Review',
+                    message: `Your payment receipt for withdrawal ${withdrawal.reference} has been received and forwarded to Admin for manual verification. Your dashboard will unlock once approved.`
+                });
+
+                const pendingInfo = await getPendingReceiptInfo(req.userId);
+                return res.status(202).json({
+                    success: true,
+                    status: 'PENDING_ADMIN_REVIEW',
+                    message: 'Receipt submitted and forwarded for Pending Admin Review. Your dashboard will remain restricted until an administrator verifies and approves your receipt.',
+                    dashboardLocked: true,
+                    pendingReceiptWithdrawal: pendingInfo.pendingReceiptWithdrawal,
+                    pendingReceiptCount: pendingInfo.pendingReceiptCount
+                });
+            };
+
+            // 6. Cross-check optional user-entered reference/TXID against withdrawal -> route mismatches to Admin Review
+            if (claimedReference) {
+                const normClaimed = claimedReference.toLowerCase();
+                const normExpectedRef = String(withdrawal.reference || '').toLowerCase();
+                const normExpectedTxid = String(withdrawal.txid || '').toLowerCase();
+
+                const matchesRef = normExpectedRef && normClaimed === normExpectedRef;
+                const matchesTxid = normExpectedTxid && (
+                    normClaimed === normExpectedTxid ||
+                    normExpectedTxid.replace(/^0x/, '') === normClaimed.replace(/^0x/, '')
+                );
+
+                if (!matchesRef && !matchesTxid) {
+                    const expectedNet = round2(Number(withdrawal.amount || 0) - Number(withdrawal.fee || 0));
+                    const feeDiff = parsedReceipt.detectedAmount !== null
+                        ? fromUnits4(toUnits4(parsedReceipt.detectedAmount) - toUnits4(expectedNet))
+                        : null;
+                    return await routeToPendingAdminReview({
+                        failureReason: 'TRANSACTION_MISMATCH',
+                        failureDetails: `Entered reference/TXID "${claimedReference}" does not match expected withdrawal reference "${withdrawal.reference}"${withdrawal.txid ? ` or payout TXID "${withdrawal.txid}"` : ''}.`,
+                        submittedRef: claimedReference,
+                        feeDifference: feeDiff
+                    });
+                }
+            }
+
+            // 7. Cross-check any WDR reference or 64-hex TXID extracted from the receipt text -> route mismatches to Admin Review
+            const refMismatch = inspectReceiptTextForReferenceMismatch(extracted.searchableRaw, withdrawal);
+            if (refMismatch) {
+                const expectedNet = round2(Number(withdrawal.amount || 0) - Number(withdrawal.fee || 0));
+                const feeDiff = parsedReceipt.detectedAmount !== null
+                    ? fromUnits4(toUnits4(parsedReceipt.detectedAmount) - toUnits4(expectedNet))
+                    : null;
+                return await routeToPendingAdminReview({
+                    failureReason: refMismatch.reason,
+                    failureDetails: refMismatch.details,
+                    submittedRef: refMismatch.detectedRef || claimedReference,
+                    feeDifference: feeDiff
+                });
+            }
+
+            // 8. Authoritative Backend Amount & Network Fee Tolerance Verification
+            const evaluation = evaluateReceiptAmountVerification({
+                withdrawal,
+                parsedReceipt,
+                settings
+            });
+
+            if (evaluation.decision === 'PENDING_ADMIN_REVIEW') {
+                return await routeToPendingAdminReview({
+                    failureReason: evaluation.reason,
+                    failureDetails: evaluation.details,
+                    detectedAmount: evaluation.detectedAmount,
+                    detectedCurrency: evaluation.detectedCurrency,
+                    detectedFeeAmount: evaluation.detectedFeeAmount,
+                    feeDifference: evaluation.feeDifference,
+                    toleranceApplied: evaluation.toleranceApplied
+                });
+            }
+
+            // 9. Auto-Verified (Exact match or within configured network fee tolerance) -> Upload to Cloudinary & publish globally
+            let uploadedCloudAsset = null;
+            try {
+                uploadedCloudAsset = await uploadBufferToCloudinary(
+                    req.file.buffer,
+                    CLOUDINARY_LIVE_FOLDER,
+                    fileMeta
+                );
+
+                const { createdReceipt } = await commitGlobalReceiptAndCleanup({
+                    user,
+                    withdrawalId: withdrawal._id,
+                    fileMeta,
+                    cloudAsset: uploadedCloudAsset,
+                    verificationStatus: 'AUTO_VERIFIED',
+                    verifiedBy: 'SYSTEM_AUTO',
+                    detectedAmount: evaluation.detectedAmount,
+                    detectedCurrency: evaluation.detectedCurrency,
+                    detectedFeeAmount: evaluation.detectedFeeAmount,
+                    feeDifference: evaluation.feeDifference,
+                    toleranceApplied: evaluation.toleranceApplied,
+                    allowPendingAdminReview: false
+                });
+
+                const displayEnabled = settings.globalReceiptsDisplayEnabled !== false;
+                const [remainingInfo, globalReceipts] = await Promise.all([
+                    getPendingReceiptInfo(req.userId),
+                    displayEnabled ? getLatestGlobalReceipts() : Promise.resolve([])
+                ]);
+
+                return res.json({
+                    success: true,
+                    status: 'VERIFIED',
+                    message: remainingInfo.locked
+                        ? 'Payment receipt automatically verified! Please upload the receipt for your next paid withdrawal to unlock your dashboard.'
+                        : 'Withdrawal payment receipt automatically verified! Your dashboard is now unlocked.',
+                    verificationDetails: evaluation.details,
+                    receipt: {
+                        _id: createdReceipt._id,
+                        withdrawalReference: createdReceipt.withdrawalReference,
+                        verificationStatus: createdReceipt.verificationStatus,
+                        uploadedAt: createdReceipt.uploadedAt
+                    },
+                    dashboardLocked: remainingInfo.locked,
+                    pendingReceiptWithdrawal: remainingInfo.pendingReceiptWithdrawal,
+                    pendingReceiptCount: remainingInfo.pendingReceiptCount,
+                    globalReceipts
+                });
+            } catch (err) {
+                if (uploadedCloudAsset && uploadedCloudAsset.publicId) {
+                    await deleteFromCloudinary(uploadedCloudAsset.publicId, uploadedCloudAsset.resourceType);
+                }
+
+                if (err instanceof HttpError) {
+                    return res.status(err.status).json({ error: err.message });
+                }
+
+                console.error('[RECEIPT_UPLOAD_AUTO_POST] Error:', err);
+                return await routeToPendingAdminReview({
+                    failureReason: 'AUTO_POST_ERROR',
+                    failureDetails: `Automatic verification succeeded (${evaluation.details}), but automatic publishing encountered an error: ${err.message || 'Unexpected storage/database error'}.`,
+                    detectedAmount: evaluation.detectedAmount,
+                    detectedCurrency: evaluation.detectedCurrency,
+                    detectedFeeAmount: evaluation.detectedFeeAmount,
+                    feeDifference: evaluation.feeDifference,
+                    toleranceApplied: evaluation.toleranceApplied
+                });
+            }
+        } catch (unexpectedErr) {
+            return handleRouteError(res, unexpectedErr, 'RECEIPT_UPLOAD');
+        }
+    });
+});
+
+app.get('/api/receipts/global', authOrAdminForReceipts, async (req, res) => {
+    try {
+        const settings = await ensureSystemSettings();
+        const displayEnabled = settings.globalReceiptsDisplayEnabled !== false;
+        const showOnDesktop = settings.globalReceiptsShowOnDesktop !== false;
+
+        if (!req.isAdminViewer && !displayEnabled) {
+            return res.json({
+                receipts: [],
+                maxLimit: GLOBAL_RECEIPT_LIMIT,
+                displayEnabled: false,
+                showOnDesktop: false
+            });
+        }
+
+        const receipts = await getLatestGlobalReceipts();
+        res.json({ receipts, maxLimit: GLOBAL_RECEIPT_LIMIT, displayEnabled, showOnDesktop });
+    } catch (err) {
+        return handleRouteError(res, err, 'GLOBAL_RECEIPTS_LIST');
+    }
+});
+
+app.get('/api/receipts/:id/file', authOrAdminForReceipts, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid receipt ID.' });
+        }
+
+        if (!req.isAdminViewer) {
+            const settings = await ensureSystemSettings();
+            if (settings.globalReceiptsDisplayEnabled === false) {
+                return res.status(403).json({ error: 'Global receipt history display is currently disabled.' });
+            }
+        }
+
+        const receipt = await GlobalWithdrawalReceipt.findById(req.params.id);
+        if (!receipt || !receipt.cloudinaryPublicId) {
+            return res.status(404).json({ error: 'Receipt not found or already rotated out.' });
+        }
+
+        const signedUrl = getPrivateCloudinaryDownloadUrl(
+            receipt.cloudinaryPublicId,
+            receipt.cloudinaryResourceType,
+            receipt.cloudinaryFormat
+        );
+
+        const cloudRes = await axios.get(signedUrl, {
+            responseType: 'stream',
+            timeout: 15000
+        });
+
+        const safeDownloadName = path.basename(receipt.originalFileName || 'receipt').replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.setHeader('Content-Type', receipt.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Disposition', `inline; filename="${safeDownloadName}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+        res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'self'");
+        res.setHeader('Cache-Control', 'private, max-age=300');
+
+        cloudRes.data.on('error', (streamErr) => {
+            console.error('[GLOBAL_RECEIPT_STREAM] Error:', streamErr.message);
+            if (!res.headersSent) res.status(502).json({ error: 'Unable to stream receipt file.' });
+            else res.end();
+        });
+        cloudRes.data.pipe(res);
+    } catch (err) {
+        if (err.response && err.response.status === 404) {
+            return res.status(404).json({ error: 'Receipt file no longer exists in cloud storage.' });
+        }
+        return handleRouteError(res, err, 'GLOBAL_RECEIPT_FILE');
+    }
+});
+
+// --- ADMIN WITHDRAWAL RECEIPT VERIFICATION (ACCEPT / REJECT) ROUTES ---
+
+app.get('/api/admin/failed-receipts', adminAuth, async (req, res) => {
+    try {
+        const failedReceipts = await FailedReceiptLog.find()
+            .populate('userId', 'username email')
+            .populate('withdrawalTransactionId', 'reference amount fee txid status receiptUploaded receiptVerificationStatus')
+            .sort({ createdAt: -1 })
+            .limit(100);
+        res.json({ failedReceipts });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_FAILED_RECEIPTS_LIST');
+    }
+});
+
+app.get('/api/admin/failed-receipts/:id/file', adminAuth, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid receipt record ID.' });
+        }
+
+        const logDoc = await FailedReceiptLog.findById(req.params.id);
+        if (!logDoc || !logDoc.cloudinaryPublicId) {
+            return res.status(404).json({ error: 'No stored receipt file is attached to this verification record.' });
+        }
+
+        const signedUrl = getPrivateCloudinaryDownloadUrl(
+            logDoc.cloudinaryPublicId,
+            logDoc.cloudinaryResourceType || (logDoc.mimeType === 'application/pdf' ? 'raw' : 'image'),
+            logDoc.cloudinaryFormat
+        );
+
+        const cloudRes = await axios.get(signedUrl, {
+            responseType: 'stream',
+            timeout: 15000
+        });
+
+        const safeDownloadName = path.basename(logDoc.originalFileName || 'review_receipt').replace(/[^a-zA-Z0-9._-]/g, '_');
+        res.setHeader('Content-Type', logDoc.mimeType || 'application/octet-stream');
+        res.setHeader('Content-Disposition', `inline; filename="${safeDownloadName}"`);
+        res.setHeader('X-Content-Type-Options', 'nosniff');
+        res.setHeader('X-Frame-Options', 'SAMEORIGIN');
+        res.setHeader('Content-Security-Policy', "default-src 'self'; frame-ancestors 'self'");
+        res.setHeader('Cache-Control', 'private, no-store');
+
+        cloudRes.data.on('error', (streamErr) => {
+            console.error('[FAILED_RECEIPT_STREAM] Error:', streamErr.message);
+            if (!res.headersSent) res.status(502).json({ error: 'Unable to stream receipt file.' });
+            else res.end();
+        });
+        cloudRes.data.pipe(res);
+    } catch (err) {
+        if (err.response && err.response.status === 404) {
+            return res.status(404).json({ error: 'Receipt file not found in cloud storage.' });
+        }
+        return handleRouteError(res, err, 'ADMIN_FAILED_RECEIPT_FILE');
+    }
+});
+
+// ADMIN ACTION: ACCEPT RECEIPT
+app.post('/api/admin/failed-receipts/:id/approve', adminAuth, async (req, res) => {
+    let liveCloudAsset = null;
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid receipt verification ID.' });
+        }
+
+        const adminNote = String(req.body?.adminNote || '').trim().slice(0, 500);
+        const logDoc = await FailedReceiptLog.findById(req.params.id);
+        if (!logDoc) return res.status(404).json({ error: 'Receipt verification record not found.' });
+        if (logDoc.reviewStatus !== 'PENDING_REVIEW') {
+            return res.status(400).json({ error: `Record is already ${logDoc.reviewStatus}.` });
+        }
+        if (!logDoc.withdrawalTransactionId || !logDoc.cloudinaryPublicId) {
+            return res.status(400).json({ error: 'Cannot approve: record has no valid linked withdrawal or stored receipt file.' });
+        }
+
+        const fileBuffer = await downloadBufferFromCloudinary(
+            logDoc.cloudinaryPublicId,
+            logDoc.cloudinaryResourceType || (logDoc.mimeType === 'application/pdf' ? 'raw' : 'image'),
+            logDoc.cloudinaryFormat
+        );
+
+        const fileMeta = validateUploadedReceiptFile({
+            originalname: logDoc.originalFileName || 'receipt',
+            mimetype: logDoc.mimeType,
+            buffer: fileBuffer
+        });
+        if (!fileMeta.valid) {
+            return res.status(400).json({ error: `Stored file failed validation: ${fileMeta.error}` });
+        }
+
+        const user = await User.findById(logDoc.userId).select('_id username email');
+        if (!user) return res.status(404).json({ error: 'Associated user no longer exists.' });
+
+        liveCloudAsset = await uploadBufferToCloudinary(fileBuffer, CLOUDINARY_LIVE_FOLDER, fileMeta);
+
+        const { claimedWithdrawal } = await commitGlobalReceiptAndCleanup({
+            user,
+            withdrawalId: logDoc.withdrawalTransactionId,
+            fileMeta,
+            cloudAsset: liveCloudAsset,
+            verificationStatus: 'ADMIN_VERIFIED',
+            verifiedBy: req.adminUsername,
+            detectedAmount: logDoc.detectedAmount,
+            detectedCurrency: logDoc.detectedCurrency || '',
+            detectedFeeAmount: logDoc.detectedFeeAmount,
+            feeDifference: logDoc.feeDifference,
+            toleranceApplied: logDoc.toleranceApplied ?? 0,
+            allowPendingAdminReview: true
+        });
+
+        const oldQuarantinePublicId = logDoc.cloudinaryPublicId;
+        const oldQuarantineResourceType = logDoc.cloudinaryResourceType || (logDoc.mimeType === 'application/pdf' ? 'raw' : 'image');
+
+        logDoc.reviewStatus = 'RESOLVED_APPROVED';
+        logDoc.reviewedBy = req.adminUsername;
+        logDoc.reviewedAt = new Date();
+        logDoc.adminNote = adminNote || 'Accepted and verified by Admin';
+        logDoc.cloudinaryPublicId = '';
+        logDoc.cloudinaryResourceType = '';
+        logDoc.cloudinaryFormat = '';
+        logDoc.cloudinaryUrl = '';
+        await logDoc.save();
+
+        await FailedReceiptLog.updateMany(
+            {
+                withdrawalTransactionId: claimedWithdrawal._id,
+                _id: { $ne: logDoc._id },
+                reviewStatus: 'PENDING_REVIEW'
+            },
+            {
+                $set: {
+                    reviewStatus: 'DISMISSED',
+                    reviewedBy: req.adminUsername,
+                    reviewedAt: new Date(),
+                    adminNote: 'Superseded by another accepted receipt for this withdrawal.'
+                }
+            }
+        );
+
+        await deleteFromCloudinary(oldQuarantinePublicId, oldQuarantineResourceType);
+
+        await logAdminAction(req, {
+            action: 'RECEIPT_ADMIN_APPROVE',
+            targetUserId: user._id,
+            details: `Accepted withdrawal receipt for ${user.username} (${claimedWithdrawal.reference}, Expected Net: $${Number(logDoc.withdrawalNetPayout || 0).toFixed(2)}, Detected: ${logDoc.detectedAmount !== null ? '$' + Number(logDoc.detectedAmount).toFixed(2) : 'Unreadable'}). Published to Global Payment Receipt History & unlocked dashboard.${adminNote ? ` Note: ${adminNote}` : ''}`
+        });
+
+        res.json({
+            message: `Receipt for ${claimedWithdrawal.reference} ACCEPTED! Published to Global Payment Receipt History and user dashboard unlocked.`
+        });
+    } catch (err) {
+        if (liveCloudAsset && liveCloudAsset.publicId) {
+            await deleteFromCloudinary(liveCloudAsset.publicId, liveCloudAsset.resourceType);
+        }
+        return handleRouteError(res, err, 'ADMIN_FAILED_RECEIPT_APPROVE');
+    }
+});
+
+// ADMIN ACTION: REJECT RECEIPT
+app.post('/api/admin/failed-receipts/:id/reject', adminAuth, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid receipt verification ID.' });
+        }
+
+        const adminNote = String(req.body?.adminNote || '').trim().slice(0, 500);
+        const rejectionReason = adminNote || 'Your submitted payment receipt did not match the expected withdrawal payout. Please upload a clear, valid payment receipt.';
+
+        const logDoc = await FailedReceiptLog.findById(req.params.id);
+        if (!logDoc) return res.status(404).json({ error: 'Receipt verification record not found.' });
+        if (logDoc.reviewStatus !== 'PENDING_REVIEW') {
+            return res.status(400).json({ error: `Record is already ${logDoc.reviewStatus}.` });
+        }
+
+        const oldPublicId = logDoc.cloudinaryPublicId;
+        const oldResourceType = logDoc.cloudinaryResourceType || (logDoc.mimeType === 'application/pdf' ? 'raw' : 'image');
+
+        logDoc.reviewStatus = 'REJECTED';
+        logDoc.reviewedBy = req.adminUsername;
+        logDoc.reviewedAt = new Date();
+        logDoc.adminNote = rejectionReason;
+        logDoc.cloudinaryPublicId = '';
+        logDoc.cloudinaryResourceType = '';
+        logDoc.cloudinaryFormat = '';
+        logDoc.cloudinaryUrl = '';
+        await logDoc.save();
+
+        if (logDoc.withdrawalTransactionId) {
+            await Transaction.findOneAndUpdate(
+                {
+                    _id: logDoc.withdrawalTransactionId,
+                    receiptUploaded: { $ne: true }
+                },
+                {
+                    $set: {
+                        receiptVerificationStatus: 'REJECTED',
+                        receiptRejectionReason: rejectionReason,
+                        activeReceiptSubmissionId: null
+                    }
+                }
+            );
+        }
+
+        if (oldPublicId) {
+            await deleteFromCloudinary(oldPublicId, oldResourceType);
+        }
+
+        if (logDoc.userId) {
+            await Notification.create({
+                userId: logDoc.userId,
+                title: '❌ Withdrawal Payment Receipt Rejected',
+                message: `Your payment receipt for withdrawal ${logDoc.withdrawalReference || ''} was rejected. Reason: ${rejectionReason} Please upload a valid replacement receipt to unlock your dashboard.`
+            });
+        }
+
+        await logAdminAction(req, {
+            action: 'RECEIPT_ADMIN_REJECT',
+            targetUserId: logDoc.userId,
+            details: `Rejected withdrawal receipt for ${logDoc.username} (${logDoc.withdrawalReference || 'N/A'}, Expected Net: $${Number(logDoc.withdrawalNetPayout || 0).toFixed(2)}, Detected: ${logDoc.detectedAmount !== null ? '$' + Number(logDoc.detectedAmount).toFixed(2) : 'Unreadable'}). Dashboard remains locked; user notified to re-upload. Reason: ${rejectionReason}`
+        });
+
+        res.json({
+            message: 'Receipt REJECTED. User dashboard remains locked, user has been notified, and a replacement receipt is now required.'
+        });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_FAILED_RECEIPT_REJECT');
+    }
+});
+
+// Backward-compatible dismiss alias (behaves identically to reject while preserving audit record)
+app.post('/api/admin/failed-receipts/:id/dismiss', adminAuth, async (req, res) => {
+    try {
+        if (!isValidObjectId(req.params.id)) {
+            return res.status(400).json({ error: 'Invalid receipt verification ID.' });
+        }
+
+        const adminNote = String(req.body?.adminNote || '').trim().slice(0, 500);
+        const rejectionReason = adminNote || 'Receipt rejected by Admin. Please upload a valid matching payment receipt.';
+        const logDoc = await FailedReceiptLog.findById(req.params.id);
+        if (!logDoc) return res.status(404).json({ error: 'Receipt verification record not found.' });
+
+        const oldPublicId = logDoc.cloudinaryPublicId;
+        const oldResourceType = logDoc.cloudinaryResourceType || (logDoc.mimeType === 'application/pdf' ? 'raw' : 'image');
+
+        logDoc.reviewStatus = 'REJECTED';
+        logDoc.reviewedBy = req.adminUsername;
+        logDoc.reviewedAt = new Date();
+        logDoc.adminNote = rejectionReason;
+        logDoc.cloudinaryPublicId = '';
+        logDoc.cloudinaryResourceType = '';
+        logDoc.cloudinaryFormat = '';
+        logDoc.cloudinaryUrl = '';
+        await logDoc.save();
+
+        if (logDoc.withdrawalTransactionId) {
+            await Transaction.findOneAndUpdate(
+                {
+                    _id: logDoc.withdrawalTransactionId,
+                    receiptUploaded: { $ne: true }
+                },
+                {
+                    $set: {
+                        receiptVerificationStatus: 'REJECTED',
+                        receiptRejectionReason: rejectionReason,
+                        activeReceiptSubmissionId: null
+                    }
+                }
+            );
+        }
+
+        if (oldPublicId) {
+            await deleteFromCloudinary(oldPublicId, oldResourceType);
+        }
+
+        if (logDoc.userId) {
+            await Notification.create({
+                userId: logDoc.userId,
+                title: '❌ Withdrawal Payment Receipt Rejected',
+                message: `Your payment receipt for withdrawal ${logDoc.withdrawalReference || ''} was rejected. Reason: ${rejectionReason} Please upload a valid replacement receipt to unlock your dashboard.`
+            });
+        }
+
+        await logAdminAction(req, {
+            action: 'RECEIPT_ADMIN_REJECT',
+            targetUserId: logDoc.userId,
+            details: `Rejected withdrawal receipt for ${logDoc.username} (${logDoc.withdrawalReference || 'N/A'}). Reason: ${rejectionReason}`
+        });
+
+        res.json({ message: 'Receipt rejected and user prompted to upload a valid replacement receipt.' });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_FAILED_RECEIPT_DISMISS');
     }
 });
 
