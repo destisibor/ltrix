@@ -176,11 +176,11 @@
         </div>
     </div>
 
-    <!-- Receipt Viewer Modal (Images & PDFs) -->
+    <!-- Receipt Viewer Modal (Full Uncropped Images & PDFs) -->
     <div id="receipt-viewer-modal"
         class="fixed inset-0 z-[10060] hidden items-center justify-center bg-black/85 backdrop-blur-sm p-4">
         <div
-            class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-3xl max-h-[90vh] flex flex-col overflow-hidden modal-anim-enter">
+            class="bg-slate-900 border border-slate-700 rounded-2xl shadow-2xl w-full max-w-4xl max-h-[94vh] flex flex-col overflow-hidden modal-anim-enter">
             <div class="p-4 border-b border-slate-800 bg-slate-800/60 flex justify-between items-center gap-3">
                 <div class="min-w-0">
                     <h3 id="receipt-viewer-title" class="text-sm sm:text-base font-bold text-white truncate">Payment
@@ -196,8 +196,7 @@
                         class="px-2.5 py-1.5 rounded-lg bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-colors">✕</button>
                 </div>
             </div>
-            <div id="receipt-viewer-body"
-                class="p-4 overflow-auto flex-1 flex items-center justify-center bg-slate-950 min-h-[320px]">
+            <div id="receipt-viewer-body" class="p-4 overflow-y-auto flex-1 bg-slate-950 min-h-[320px]">
             </div>
         </div>
     </div>
@@ -382,9 +381,45 @@
                             </p>
                         </div>
 
+                        <div class="p-3 bg-slate-950 rounded-lg border border-slate-800 space-y-3">
+                            <p class="text-[11px] font-bold text-emerald-400">User Dashboard Display Controls</p>
+
+                            <div class="flex items-center justify-between gap-3">
+                                <div>
+                                    <span class="block text-slate-200 font-semibold">Show in User Dashboard</span>
+                                    <span class="block text-[10px] text-slate-500">Turn OFF to completely remove Global
+                                        Payment Receipt History from user dashboards.</span>
+                                </div>
+                                <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                                    <input type="checkbox" id="set-global-receipts-enabled" class="sr-only peer"
+                                        onchange="syncReceiptDisplayToggleState()" checked>
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-emerald-500">
+                                    </div>
+                                </label>
+                            </div>
+
+                            <div id="desktop-receipt-toggle-row"
+                                class="flex items-center justify-between gap-3 pt-2 border-t border-slate-800 transition-opacity">
+                                <div>
+                                    <span class="block text-slate-200 font-semibold">Show on Laptop / Desktop
+                                        View</span>
+                                    <span class="block text-[10px] text-slate-500">Turn OFF to hide the display on
+                                        laptops/desktops while keeping it on mobile phones.</span>
+                                </div>
+                                <label class="relative inline-flex items-center cursor-pointer shrink-0">
+                                    <input type="checkbox" id="set-global-receipts-desktop" class="sr-only peer"
+                                        checked>
+                                    <div
+                                        class="w-9 h-5 bg-slate-700 peer-focus:outline-none rounded-full peer peer-checked:after:translate-x-full peer-checked:after:border-white after:content-[''] after:absolute after:top-[2px] after:left-[2px] after:bg-white after:border-slate-300 after:border after:rounded-full after:h-4 after:w-4 after:transition-all peer-checked:bg-sky-500">
+                                    </div>
+                                </label>
+                            </div>
+                        </div>
+
                         <button type="submit" id="btn-save-tolerance"
                             class="w-full py-2.5 bg-amber-500 hover:bg-amber-600 text-slate-950 font-extrabold rounded transition-colors">
-                            Save Tolerance Settings
+                            Save Tolerance & Display Settings
                         </button>
                     </form>
                 </div>
@@ -407,6 +442,33 @@
                         class="w-full py-2 bg-slate-800 hover:bg-slate-700 text-orange-400 border border-slate-700 text-xs font-bold rounded transition-colors">
                         Reset All Hot Plan Slots
                     </button>
+
+                    <!-- Sunday Availability Schedule -->
+                    <div class="pt-3 border-t border-slate-800 space-y-2.5 text-xs">
+                        <label class="block text-slate-400 font-semibold">Sunday Availability Mode:</label>
+                        <select id="hot-schedule-mode"
+                            class="w-full p-2.5 rounded bg-slate-950 border border-slate-700 text-white focus:outline-none focus:border-orange-500">
+                            <option value="ALL_SUNDAYS">Every Sunday (Default)</option>
+                            <option value="SELECTED_SUNDAYS">Selected Sundays Only</option>
+                        </select>
+
+                        <div class="flex gap-2">
+                            <input type="date" id="hot-sunday-picker"
+                                class="flex-1 p-2 rounded bg-slate-950 border border-slate-700 text-white text-xs focus:outline-none focus:border-orange-500" />
+                            <button type="button" onclick="addHotSundayDate()"
+                                class="px-3 py-2 bg-orange-500/20 hover:bg-orange-500/30 text-orange-300 border border-orange-500/40 rounded font-bold shrink-0 transition-colors">
+                                + Add
+                            </button>
+                        </div>
+
+                        <div id="hot-enabled-sundays-list" class="flex flex-wrap gap-1.5"></div>
+
+                        <button type="button" onclick="saveHotSundaySchedule()"
+                            class="w-full py-2 bg-orange-500 hover:bg-orange-600 text-slate-950 font-extrabold rounded transition-colors">
+                            Save Sunday Schedule
+                        </button>
+                    </div>
+
                     <div
                         class="flex items-center justify-between text-xs text-slate-400 pt-2 border-t border-slate-800">
                         <span>Promo Budget: <strong id="promo-budget-display"
@@ -794,6 +856,9 @@
         let currentUserPage = 1;
         const USERS_PER_PAGE = 5;
 
+        // Hot Plan Sunday Schedule State
+        let adminHotSundays = [];
+
         // Withdrawal Receipt Verification Queue State
         let globalFailedReceiptsList = [];
         let currentReceiptReviewFilter = 'PENDING_REVIEW';
@@ -973,6 +1038,7 @@
             activeUserId = null;
             globalUsersList = [];
             globalFailedReceiptsList = [];
+            adminHotSundays = [];
             currentUserPage = 1;
             closeReceiptViewer();
 
@@ -994,7 +1060,74 @@
             loadAdminData();
         }
 
-        // === RECEIPT VERIFICATION, TOLERANCE & VIEWER LOGIC ===
+        // === HOT PLAN SUNDAY SCHEDULE LOGIC ===
+
+        function renderHotSundaysList() {
+            const el = document.getElementById('hot-enabled-sundays-list');
+            if (!el) return;
+            el.innerHTML = adminHotSundays.length
+                ? adminHotSundays.map(d => `
+                    <span class="inline-flex items-center gap-1.5 px-2 py-1 rounded bg-slate-950 border border-slate-700 text-[11px] font-mono text-amber-300">
+                        ${escapeHtml(d)}
+                        <button type="button" data-date="${escapeHtml(d)}" onclick="removeHotSundayDate(this.dataset.date)" class="text-rose-400 hover:text-rose-300 font-bold">✕</button>
+                    </span>
+                `).join('')
+                : '<span class="text-[11px] text-slate-500">No specific Sundays selected.</span>';
+        }
+
+        function addHotSundayDate() {
+            const picker = document.getElementById('hot-sunday-picker');
+            const val = picker ? picker.value : '';
+            if (!val) return showToast('Pick a Sunday date first.', 'warning');
+            const [y, m, d] = val.split('-').map(Number);
+            if (new Date(Date.UTC(y, m - 1, d, 12, 0, 0)).getUTCDay() !== 0) {
+                return showToast('Selected date must be a Sunday.', 'error');
+            }
+            if (!adminHotSundays.includes(val)) {
+                adminHotSundays.push(val);
+                adminHotSundays.sort();
+                renderHotSundaysList();
+            }
+            if (picker) picker.value = '';
+        }
+
+        function removeHotSundayDate(dateStr) {
+            adminHotSundays = adminHotSundays.filter(d => d !== dateStr);
+            renderHotSundaysList();
+        }
+
+        async function saveHotSundaySchedule() {
+            const mode = document.getElementById('hot-schedule-mode').value;
+            if (mode === 'SELECTED_SUNDAYS' && adminHotSundays.length === 0) {
+                return showToast('Add at least one Sunday or switch back to Every Sunday.', 'warning');
+            }
+            try {
+                await apiCall('/api/admin/hot-window', 'POST', {
+                    hotPlanScheduleMode: mode,
+                    hotPlanEnabledSundays: adminHotSundays
+                });
+                showToast('Hot Plan Sunday schedule saved.', 'success');
+                loadAdminData();
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        }
+
+        // === RECEIPT VERIFICATION, TOLERANCE, DISPLAY CONTROLS & VIEWER LOGIC ===
+
+        function syncReceiptDisplayToggleState() {
+            const masterToggle = document.getElementById('set-global-receipts-enabled');
+            const desktopToggle = document.getElementById('set-global-receipts-desktop');
+            const desktopRow = document.getElementById('desktop-receipt-toggle-row');
+            if (!masterToggle || !desktopToggle) return;
+
+            const isEnabled = masterToggle.checked;
+            desktopToggle.disabled = !isEnabled;
+            if (desktopRow) {
+                desktopRow.classList.toggle('opacity-40', !isEnabled);
+                desktopRow.classList.toggle('pointer-events-none', !isEnabled);
+            }
+        }
 
         function applyTolerancePreset(value) {
             const input = document.getElementById('set-wdr-fee-tolerance');
@@ -1018,6 +1151,8 @@
             const toleranceVal = parseFloat(document.getElementById('set-wdr-fee-tolerance').value);
             const currencyVal = document.getElementById('set-wdr-tolerance-currency').value;
             const networkVal = document.getElementById('set-wdr-tolerance-network').value;
+            const globalReceiptsDisplayEnabled = document.getElementById('set-global-receipts-enabled')?.checked !== false;
+            const globalReceiptsShowOnDesktop = document.getElementById('set-global-receipts-desktop')?.checked !== false;
 
             if (!Number.isFinite(toleranceVal) || toleranceVal < 0 || toleranceVal > 5) {
                 return showToast('Network fee tolerance must be between $0.00 and $5.00.', 'error');
@@ -1032,7 +1167,9 @@
                 const data = await apiCall('/api/admin/receipt-verification-settings', 'PUT', {
                     withdrawalNetworkFeeToleranceUsd: toleranceVal,
                     withdrawalToleranceCurrency: currencyVal,
-                    withdrawalToleranceNetwork: networkVal
+                    withdrawalToleranceNetwork: networkVal,
+                    globalReceiptsDisplayEnabled,
+                    globalReceiptsShowOnDesktop
                 });
                 showToast(data.message, 'success');
                 loadAdminData();
@@ -1052,9 +1189,9 @@
 
             const body = document.getElementById('receipt-viewer-body');
             if (isPdf) {
-                body.innerHTML = `<iframe src="${escapeHtml(url)}" class="w-full h-[65vh] rounded-lg border border-slate-800 bg-white"></iframe>`;
+                body.innerHTML = `<iframe src="${escapeHtml(url)}" class="w-full h-[78vh] rounded-lg border border-slate-800 bg-white"></iframe>`;
             } else {
-                body.innerHTML = `<img src="${escapeHtml(url)}" alt="Payment Receipt" class="max-h-[70vh] w-auto rounded-lg border border-slate-800 object-contain" />`;
+                body.innerHTML = `<img src="${escapeHtml(url)}" alt="Payment Receipt" class="w-full max-w-2xl h-auto object-contain mx-auto block rounded-lg border border-slate-800" />`;
             }
 
             const modal = document.getElementById('receipt-viewer-modal');
@@ -1326,17 +1463,32 @@
 
                 renderAdminBankAccounts(data.settings.nairaBankAccounts || []);
 
-                // Populate Receipt Verification Network Fee Tolerance Settings
+                // Populate Receipt Verification Network Fee Tolerance & Display Settings
                 const tolInput = document.getElementById('set-wdr-fee-tolerance');
                 if (tolInput) {
                     tolInput.value = Number(data.settings.withdrawalNetworkFeeToleranceUsd ?? 0.05).toFixed(2);
                     document.getElementById('set-wdr-tolerance-currency').value = data.settings.withdrawalToleranceCurrency || 'USDT';
                     document.getElementById('set-wdr-tolerance-network').value = data.settings.withdrawalToleranceNetwork || 'BEP20';
                     updateToleranceExampleNote();
+
+                    const masterEl = document.getElementById('set-global-receipts-enabled');
+                    const desktopEl = document.getElementById('set-global-receipts-desktop');
+                    if (masterEl) masterEl.checked = data.settings.globalReceiptsDisplayEnabled !== false;
+                    if (desktopEl) desktopEl.checked = data.settings.globalReceiptsShowOnDesktop !== false;
+                    syncReceiptDisplayToggleState();
                 }
 
-                // Hot Window
+                // Hot Window & Sunday Schedule
                 document.getElementById('hot-force-toggle').checked = data.hotWindow.forceHotWindowOpen;
+                const schedModeEl = document.getElementById('hot-schedule-mode');
+                if (schedModeEl) {
+                    schedModeEl.value = data.settings.hotPlanScheduleMode || 'ALL_SUNDAYS';
+                }
+                adminHotSundays = Array.isArray(data.settings.hotPlanEnabledSundays)
+                    ? [...data.settings.hotPlanEnabledSundays]
+                    : [];
+                renderHotSundaysList();
+
                 const promoBudgetVal = Number(data.transparency?.verifiedPromotionalBudget ?? data.settings?.verifiedPromotionalBudget ?? 0);
                 document.getElementById('promo-budget-display').innerText = `$${promoBudgetVal.toFixed(2)}`;
 

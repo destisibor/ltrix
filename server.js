@@ -1242,6 +1242,8 @@ const nairaBankSchema = new mongoose.Schema({
 const systemSettingSchema = new mongoose.Schema({
     key: { type: String, unique: true, default: 'GLOBAL_CONFIG' },
     forceHotWindowOpen: { type: Boolean, default: false },
+    hotPlanScheduleMode: { type: String, enum: ['ALL_SUNDAYS', 'SELECTED_SUNDAYS'], default: 'ALL_SUNDAYS' },
+    hotPlanEnabledSundays: { type: [String], default: [] },
     verifiedPromotionalBudget: { type: Number, default: 5000 },
     businessRegistrationNo: { type: String, default: 'LTRIX-GLOBAL-RC-20268841' },
     receiptSequence: { type: Number, default: 0 },
@@ -1680,6 +1682,8 @@ async function ensureSystemSettings() {
         settings = await SystemSetting.create({
             key: 'GLOBAL_CONFIG',
             forceHotWindowOpen: false,
+            hotPlanScheduleMode: 'ALL_SUNDAYS',
+            hotPlanEnabledSundays: [],
             verifiedPromotionalBudget: 5000,
             businessRegistrationNo: 'LTRIX-GLOBAL-RC-20268841',
             receiptSequence: 0,
@@ -1748,6 +1752,9 @@ async function ensureSystemSettings() {
             modified = true;
         }
 
+        if (!settings.hotPlanScheduleMode) { settings.hotPlanScheduleMode = 'ALL_SUNDAYS'; modified = true; }
+        if (!Array.isArray(settings.hotPlanEnabledSundays)) { settings.hotPlanEnabledSundays = []; modified = true; }
+
         if (settings.receiptSequence === undefined) { settings.receiptSequence = 0; modified = true; }
         if (settings.withdrawalNetworkFeeToleranceUsd === undefined) { settings.withdrawalNetworkFeeToleranceUsd = 0.05; modified = true; }
         if (!settings.withdrawalToleranceCurrency) { settings.withdrawalToleranceCurrency = 'USDT'; modified = true; }
@@ -1799,20 +1806,34 @@ function getStartOfUtcDay(date = new Date()) {
     return new Date(Date.UTC(date.getUTCFullYear(), date.getUTCMonth(), date.getUTCDate(), 0, 0, 0, 0));
 }
 
+function getWatDateKey(date = new Date()) {
+    const wat = new Date(date.getTime() + (60 * 60 * 1000));
+    const y = wat.getUTCFullYear();
+    const m = String(wat.getUTCMonth() + 1).padStart(2, '0');
+    const d = String(wat.getUTCDate()).padStart(2, '0');
+    return { key: `${y}-${m}-${d}`, day: wat.getUTCDay(), hour: wat.getUTCHours() };
+}
+
 async function getHotWindowStatus() {
     const settings = await ensureSystemSettings();
-    const forceOpen = settings ? settings.forceHotWindowOpen : false;
+    const forceOpen = Boolean(settings?.forceHotWindowOpen);
+    const scheduleMode = settings?.hotPlanScheduleMode === 'SELECTED_SUNDAYS' ? 'SELECTED_SUNDAYS' : 'ALL_SUNDAYS';
+    const enabledSundays = Array.isArray(settings?.hotPlanEnabledSundays) ? settings.hotPlanEnabledSundays : [];
 
-    const now = new Date();
-    const watTime = new Date(now.getTime() + (60 * 60 * 1000));
-    const day = watTime.getUTCDay();
-    const hour = watTime.getUTCHours();
+    const { key: watDateKey, day, hour } = getWatDateKey();
+    const isSunday = day === 0;
+    const isScheduledSundayWindow = isSunday && hour >= 9 && hour < 12;
+    const isSundayAllowedBySchedule =
+        scheduleMode === 'ALL_SUNDAYS' || enabledSundays.includes(watDateKey);
 
-    const isScheduledSundayWindow = (day === 0 && hour >= 9 && hour < 12);
     return {
-        isOpen: forceOpen || isScheduledSundayWindow,
+        isOpen: forceOpen || (isScheduledSundayWindow && isSundayAllowedBySchedule),
         isScheduledSundayWindow,
+        isSundayAllowedBySchedule,
         forceHotWindowOpen: forceOpen,
+        scheduleMode,
+        enabledSundays,
+        watDateKey,
         verifiedPromotionalBudget: settings ? settings.verifiedPromotionalBudget : 5000
     };
 }
@@ -3760,9 +3781,10 @@ app.post('/api/packages/purchase', auth, requireNoPendingReceipt, financialActio
         if (plan.category === 'HOT') {
             const hotWindow = await getHotWindowStatus();
             if (!hotWindow.isOpen) {
-                return res.status(400).json({
-                    error: '🔥 Hot Plans are only open on Sundays between 9:00 AM and 12:00 PM!'
-                });
+                const msg = (hotWindow.isScheduledSundayWindow && !hotWindow.isSundayAllowedBySchedule)
+                    ? '🔥 Hot Plans are not scheduled for this Sunday due to other platform activities. Please check back on the next scheduled Sunday.'
+                    : '🔥 Hot Plans are only open on Sundays between 9:00 AM and 12:00 PM!';
+                return res.status(400).json({ error: msg });
             }
         }
 
@@ -4718,15 +4740,48 @@ app.post('/api/admin/deposits/:id/decision', adminAuth, async (req, res) => {
 
 app.post('/api/admin/hot-window', adminAuth, async (req, res) => {
     try {
-        const { forceHotWindowOpen, resetSlots, verifiedPromotionalBudget } = req.body;
+        const {
+            forceHotWindowOpen,
+            resetSlots,
+            verifiedPromotionalBudget,
+            hotPlanScheduleMode,
+            hotPlanEnabledSundays
+        } = req.body;
         const update = {};
+
         if (forceHotWindowOpen !== undefined) update.forceHotWindowOpen = Boolean(forceHotWindowOpen);
+
         if (verifiedPromotionalBudget !== undefined) {
             const parsedBudget = Number(verifiedPromotionalBudget);
             if (!isFinite(parsedBudget) || parsedBudget < 0) {
                 return res.status(400).json({ error: 'Promotional budget must be a valid non-negative number.' });
             }
             update.verifiedPromotionalBudget = round2(parsedBudget);
+        }
+
+        if (hotPlanScheduleMode !== undefined) {
+            if (!['ALL_SUNDAYS', 'SELECTED_SUNDAYS'].includes(hotPlanScheduleMode)) {
+                return res.status(400).json({ error: 'Invalid Hot Plan schedule mode.' });
+            }
+            update.hotPlanScheduleMode = hotPlanScheduleMode;
+        }
+
+        if (hotPlanEnabledSundays !== undefined) {
+            if (!Array.isArray(hotPlanEnabledSundays)) {
+                return res.status(400).json({ error: 'Enabled Sundays must be an array of YYYY-MM-DD dates.' });
+            }
+            const normalized = [...new Set(hotPlanEnabledSundays.map(d => String(d || '').trim()).filter(Boolean))].sort();
+            for (const dateStr of normalized) {
+                if (!/^\d{4}-\d{2}-\d{2}$/.test(dateStr)) {
+                    return res.status(400).json({ error: `Invalid date format: ${dateStr}` });
+                }
+                const [y, m, d] = dateStr.split('-').map(Number);
+                const check = new Date(Date.UTC(y, m - 1, d, 12, 0, 0));
+                if (check.getUTCDay() !== 0) {
+                    return res.status(400).json({ error: `${dateStr} is not a Sunday.` });
+                }
+            }
+            update.hotPlanEnabledSundays = normalized;
         }
 
         const settings = await SystemSetting.findOneAndUpdate(
@@ -4741,11 +4796,11 @@ app.post('/api/admin/hot-window', adminAuth, async (req, res) => {
 
         await logAdminAction(req, {
             action: 'HOT_WINDOW_UPDATE',
-            details: `ForceOpen=${settings.forceHotWindowOpen}, PromoBudget=$${settings.verifiedPromotionalBudget.toFixed(2)}, ResetSlots=${Boolean(resetSlots)}`
+            details: `ForceOpen=${settings.forceHotWindowOpen}, ScheduleMode=${settings.hotPlanScheduleMode}, EnabledSundays=[${(settings.hotPlanEnabledSundays || []).join(', ')}], PromoBudget=$${settings.verifiedPromotionalBudget.toFixed(2)}, ResetSlots=${Boolean(resetSlots)}`
         });
 
         res.json({
-            message: `Settings updated (${settings.forceHotWindowOpen ? 'FORCE OPEN' : 'AUTO SUNDAY'})${resetSlots ? ' & Slots Reset!' : ''}`,
+            message: `Settings updated (${settings.forceHotWindowOpen ? 'FORCE OPEN' : settings.hotPlanScheduleMode})${resetSlots ? ' & Slots Reset!' : ''}`,
             settings
         });
     } catch (err) {
@@ -6084,6 +6139,11 @@ cron.schedule('* * * * *', async () => {
 
 cron.schedule('59 8 * * 0', async () => {
     try {
+        const status = await getHotWindowStatus();
+        if (!status.forceHotWindowOpen && !status.isSundayAllowedBySchedule) {
+            console.log(`Skipping Sunday Hot Plan slot reset for ${status.watDateKey} (not scheduled).`);
+            return;
+        }
         await PackagePlan.updateMany({ category: 'HOT' }, { $set: { slotsClaimed: 0 } });
         console.log('Sunday Hot Plan slots reset for 9:00 AM WAT opening.');
     } catch (err) {
