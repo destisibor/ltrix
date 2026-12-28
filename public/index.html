@@ -1974,6 +1974,61 @@
                     </div>
                 </div>
 
+                <!-- Password Reset Attempts & IP Tracker -->
+                <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-rose-500/40 space-y-4">
+                    <div class="flex flex-wrap justify-between items-center gap-2 border-b border-slate-800 pb-3">
+                        <div>
+                            <h2 class="text-base sm:text-lg font-bold text-rose-400">🔐 Password Reset Attempts &amp; IP
+                                Tracker</h2>
+                            <p class="text-[10px] sm:text-[11px] text-slate-400 mt-0.5">
+                                Track accounts, IP addresses, browser agents, failed OTP codes, and rate-limited
+                                attempts (retained 90 days).
+                            </p>
+                        </div>
+                        <span id="admin-reset-logs-badge"
+                            class="text-[10px] sm:text-xs px-2.5 py-1 rounded-full bg-rose-500/20 text-rose-300 border border-rose-500/40 font-bold">
+                            0 Suspicious (24h)
+                        </span>
+                    </div>
+
+                    <div class="flex flex-col sm:flex-row gap-2">
+                        <input type="text" id="admin-reset-logs-search"
+                            placeholder="Search username, email, or IP address..."
+                            onkeydown="if(event.key==='Enter'){event.preventDefault(); searchPasswordResetLogs();}"
+                            class="flex-1 p-2.5 rounded bg-slate-950 border border-slate-700 text-xs text-white focus:outline-none focus:border-rose-500" />
+                        <div class="flex gap-1.5">
+                            <button type="button" onclick="searchPasswordResetLogs()"
+                                class="px-3 py-2 rounded bg-rose-500 hover:bg-rose-600 text-slate-950 text-xs font-extrabold transition-colors">
+                                Search
+                            </button>
+                            <button type="button" onclick="clearPasswordResetSearch()"
+                                class="px-3 py-2 rounded bg-slate-800 hover:bg-slate-700 text-slate-300 text-xs font-bold transition-colors">
+                                Reset
+                            </button>
+                        </div>
+                    </div>
+
+                    <div class="flex flex-wrap gap-1.5 text-[10px] sm:text-[11px]">
+                        <button type="button" id="prl-filter-ALL" onclick="setPasswordResetFilter('ALL')"
+                            class="px-3 py-1.5 rounded bg-rose-500 text-slate-950 font-bold transition-colors">All
+                            Attempts</button>
+                        <button type="button" id="prl-filter-SUSPICIOUS" onclick="setPasswordResetFilter('SUSPICIOUS')"
+                            class="px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors">Suspicious
+                            / Failed</button>
+                        <button type="button" id="prl-filter-OTP_REQUESTED"
+                            onclick="setPasswordResetFilter('OTP_REQUESTED')"
+                            class="px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors">OTP
+                            Requested</button>
+                        <button type="button" id="prl-filter-RESET_SUCCESS"
+                            onclick="setPasswordResetFilter('RESET_SUCCESS')"
+                            class="px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors">Reset
+                            Success</button>
+                    </div>
+
+                    <div id="admin-reset-logs-list"
+                        class="space-y-2.5 max-h-[28rem] overflow-y-auto pr-1 text-[10px] sm:text-xs"></div>
+                </div>
+
                 <!-- Pending Deposits -->
                 <div class="bg-slate-900 p-4 sm:p-5 rounded-xl border border-slate-800 space-y-4">
                     <h2 class="text-base sm:text-lg font-bold text-amber-400 border-b border-slate-800 pb-2">⏳ Pending
@@ -2186,6 +2241,10 @@
         let currentReceiptReviewFilter = 'PENDING_REVIEW';
         const MAX_RECEIPT_BYTES = 5 * 1024 * 1024;
         const ALLOWED_RECEIPT_MIMES = ['image/jpeg', 'image/png', 'image/webp', 'application/pdf'];
+
+        // Password Reset Attempts & IP Tracker State
+        let globalPasswordResetLogs = [];
+        let currentResetLogFilter = 'ALL';
 
         // Cookie-backed in-memory session state (no JWTs in localStorage)
         let isAuthenticated = false;
@@ -2645,6 +2704,10 @@
             isDashboardLocked = false;
             pendingReceiptWithdrawal = null;
             globalFailedReceiptsList = [];
+            globalPasswordResetLogs = [];
+            currentResetLogFilter = 'ALL';
+            const resetSearchInput = document.getElementById('admin-reset-logs-search');
+            if (resetSearchInput) resetSearchInput.value = '';
             clearSelectedReceipt();
             closeMandatoryReceiptPortal();
             closeReceiptViewer();
@@ -3139,6 +3202,169 @@
             } catch (err) {
                 showToast(err.message, 'error');
             }
+        }
+
+        // === EMBEDDED ADMIN PASSWORD RESET ATTEMPTS & IP TRACKER ===
+
+        const SUSPICIOUS_RESET_EVENTS = new Set([
+            'UNKNOWN_ACCOUNT',
+            'SUSPENDED_ACCOUNT',
+            'INVALID_EMAIL_FORMAT',
+            'RESET_INVALID_OTP',
+            'RESET_LOCKED_OUT',
+            'RESET_NO_ACTIVE_OTP',
+            'RATE_LIMITED',
+            'EMAIL_SEND_FAILED'
+        ]);
+
+        function getResetEventBadgeStyle(eventType) {
+            switch (eventType) {
+                case 'RESET_SUCCESS':
+                    return 'bg-emerald-500/15 text-emerald-300 border-emerald-500/40';
+                case 'OTP_REQUESTED':
+                    return 'bg-sky-500/15 text-sky-300 border-sky-500/40';
+                case 'RESET_LOCKED_OUT':
+                case 'RATE_LIMITED':
+                case 'RESET_INVALID_OTP':
+                case 'UNKNOWN_ACCOUNT':
+                    return 'bg-rose-500/20 text-rose-300 border-rose-500/40';
+                default:
+                    return 'bg-amber-500/20 text-amber-300 border-amber-500/40';
+            }
+        }
+
+        function setPasswordResetFilter(filter) {
+            currentResetLogFilter = filter;
+            ['ALL', 'SUSPICIOUS', 'OTP_REQUESTED', 'RESET_SUCCESS'].forEach(tab => {
+                const btn = document.getElementById(`prl-filter-${tab}`);
+                if (!btn) return;
+                if (tab === filter) {
+                    btn.className = 'px-3 py-1.5 rounded bg-rose-500 text-slate-950 font-bold transition-colors';
+                } else {
+                    btn.className = 'px-3 py-1.5 rounded bg-slate-800 text-slate-300 hover:bg-slate-700 font-semibold transition-colors';
+                }
+            });
+            searchPasswordResetLogs();
+        }
+
+        function filterByResetIp(ip) {
+            const input = document.getElementById('admin-reset-logs-search');
+            if (!input || !ip) return;
+            input.value = ip;
+            searchPasswordResetLogs();
+        }
+
+        function clearPasswordResetSearch() {
+            const input = document.getElementById('admin-reset-logs-search');
+            if (input) input.value = '';
+            setPasswordResetFilter('ALL');
+        }
+
+        function copyResetIp(ip) {
+            if (!ip) return;
+            navigator.clipboard.writeText(ip)
+                .then(() => showToast(`Copied IP: ${ip}`, 'success'))
+                .catch(() => showToast('Unable to copy IP address.', 'error'));
+        }
+
+        async function searchPasswordResetLogs() {
+            const q = String(document.getElementById('admin-reset-logs-search')?.value || '').trim();
+            try {
+                const params = new URLSearchParams({ filter: currentResetLogFilter });
+                if (q) params.set('q', q);
+                const data = await apiCall(`/api/admin/password-reset-logs?${params.toString()}`);
+                renderPasswordResetLogs(data.passwordResetLogs || [], false);
+            } catch (err) {
+                showToast(err.message, 'error');
+            }
+        }
+
+        function renderPasswordResetLogs(logs = null, updateBadge = true) {
+            if (Array.isArray(logs)) {
+                globalPasswordResetLogs = logs;
+            }
+
+            const container = document.getElementById('admin-reset-logs-list');
+            const badge = document.getElementById('admin-reset-logs-badge');
+            if (!container) return;
+
+            if (updateBadge && badge) {
+                const cutoff = Date.now() - 24 * 60 * 60 * 1000;
+                const suspicious24h = globalPasswordResetLogs.filter(
+                    l => SUSPICIOUS_RESET_EVENTS.has(l.eventType) && new Date(l.createdAt).getTime() >= cutoff
+                ).length;
+                badge.innerText = `${suspicious24h} Suspicious (24h)`;
+            }
+
+            const suspiciousCountByIp = {};
+            for (const l of globalPasswordResetLogs) {
+                if (l.ipAddress && SUSPICIOUS_RESET_EVENTS.has(l.eventType)) {
+                    suspiciousCountByIp[l.ipAddress] = (suspiciousCountByIp[l.ipAddress] || 0) + 1;
+                }
+            }
+
+            if (globalPasswordResetLogs.length === 0) {
+                container.innerHTML = '<p class="text-slate-500 text-center py-4">No password reset attempts match this filter.</p>';
+                return;
+            }
+
+            container.innerHTML = globalPasswordResetLogs.map(log => {
+                const userObj = (log.userId && typeof log.userId === 'object') ? log.userId : null;
+                const userIdStr = userObj ? (userObj._id || '') : (log.userId || '');
+                const displayName = log.username || userObj?.username || 'Unmatched / Unknown';
+                const displayEmail = log.email || userObj?.email || '';
+                const ip = log.ipAddress || 'unknown';
+                const isRepeatedIp = (suspiciousCountByIp[ip] || 0) >= 3;
+                const isSuspicious = SUSPICIOUS_RESET_EVENTS.has(log.eventType);
+                const canSuspend = Boolean(userIdStr) && userObj && userObj.role !== 'SUPERADMIN' && userObj.status === 'ACTIVE';
+
+                return `
+                    <div class="bg-slate-950 p-3 rounded-xl border ${isSuspicious ? 'border-rose-500/40' : 'border-slate-800'} space-y-2">
+                        <div class="flex flex-wrap justify-between items-start gap-2">
+                            <div class="min-w-0 space-y-0.5">
+                                <p class="font-bold text-white truncate">
+                                    ${escapeHtml(displayName)}
+                                    ${displayEmail ? `<span class="text-slate-400 font-normal">(${escapeHtml(displayEmail)})</span>` : ''}
+                                </p>
+                                ${log.identifierAttempted ? `<p class="text-[10px] text-slate-400 font-mono truncate">Submitted ID: ${escapeHtml(log.identifierAttempted)}</p>` : ''}
+                            </div>
+                            <div class="flex flex-wrap items-center gap-1 shrink-0">
+                                ${isRepeatedIp ? `<span class="px-2 py-0.5 rounded bg-rose-600/25 text-rose-300 border border-rose-500/50 text-[9px] font-extrabold">REPEATED IP (${suspiciousCountByIp[ip]})</span>` : ''}
+                                <span class="px-2 py-0.5 rounded border text-[9px] font-bold ${getResetEventBadgeStyle(log.eventType)}">
+                                    ${escapeHtml(log.eventType)}
+                                </span>
+                            </div>
+                        </div>
+
+                        <div class="flex flex-wrap items-center justify-between gap-2 bg-slate-900 px-2.5 py-2 rounded-lg border border-slate-800">
+                            <div class="min-w-0">
+                                <span class="text-[9px] text-slate-400 uppercase mr-1">IP:</span>
+                                <span class="font-mono font-bold text-amber-300">${escapeHtml(ip)}</span>
+                            </div>
+                            <div class="flex flex-wrap gap-1.5">
+                                <button type="button" data-ip="${escapeHtml(ip)}" onclick="copyResetIp(this.dataset.ip)"
+                                    class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-emerald-400 border border-slate-700 text-[10px] font-bold transition-colors">
+                                    Copy IP
+                                </button>
+                                <button type="button" data-ip="${escapeHtml(ip)}" onclick="filterByResetIp(this.dataset.ip)"
+                                    class="px-2 py-1 rounded bg-slate-800 hover:bg-slate-700 text-sky-300 border border-slate-700 text-[10px] font-bold transition-colors">
+                                    Filter IP
+                                </button>
+                                ${canSuspend ? `
+                                    <button type="button" data-id="${escapeHtml(userIdStr)}" onclick="updateUserStatus(this.dataset.id, 'SUSPENDED')"
+                                        class="px-2 py-1 rounded bg-amber-500/20 hover:bg-amber-500/30 text-amber-300 border border-amber-500/40 text-[10px] font-bold transition-colors">
+                                        Suspend
+                                    </button>
+                                ` : ''}
+                            </div>
+                        </div>
+
+                        <p class="text-slate-300 text-[10px] leading-snug">${escapeHtml(log.details)}</p>
+                        ${log.userAgent ? `<p class="text-[9px] text-slate-500 truncate" title="${escapeHtml(log.userAgent)}">Device: ${escapeHtml(log.userAgent)}</p>` : ''}
+                        <p class="text-[9px] text-slate-500">${escapeHtml(new Date(log.createdAt).toLocaleString())}</p>
+                    </div>
+                `;
+            }).join('');
         }
 
         // === EMBEDDED ADMIN RECEIPT TOLERANCE & VERIFICATION QUEUE ===
@@ -4549,11 +4775,16 @@
                     document.getElementById('set-leader-refs').value = Number(data.settings.leaderRequiredReferrals ?? 10);
                 }
 
-                // Render Coupons, Vendors, Receipt Verification Queue & Verified Global Receipts
+                // Render Coupons, Vendors, Receipt Verification Queue, Verified Global Receipts & Password Reset IP Tracker
                 renderAdminCoupons(data.coupons || []);
                 renderAdminVendors(data.vendors || []);
                 renderAdminFailedReceipts(data.failedReceipts || []);
                 renderAdminGlobalReceipts(data.globalReceipts || []);
+                renderPasswordResetLogs(data.passwordResetLogs || [], true);
+                const resetSearchVal = String(document.getElementById('admin-reset-logs-search')?.value || '').trim();
+                if (currentResetLogFilter !== 'ALL' || resetSearchVal) {
+                    searchPasswordResetLogs();
+                }
 
                 document.getElementById('pending-deposits-list').innerHTML = data.deposits.filter(d => ['PENDING', 'PROCESSING'].includes(d.status)).map(d => `
                     <div class="bg-slate-950 p-3 rounded border border-slate-800 flex flex-col sm:flex-row justify-between sm:items-center gap-3">

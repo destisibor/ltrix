@@ -225,6 +225,38 @@ function handleRouteError(res, err, context = 'API') {
     return res.status(500).json({ error: 'An internal server error occurred. Please try again.' });
 }
 
+function getClientIp(req) {
+    const raw = String(req.ip || req.socket?.remoteAddress || 'unknown').trim();
+    return raw.replace(/^::ffff:/i, '').slice(0, 64) || 'unknown';
+}
+
+async function logPasswordResetEvent(req, {
+    userId = null,
+    identifierAttempted = '',
+    username = '',
+    email = '',
+    eventType,
+    details = ''
+}) {
+    try {
+        const ResetLogModel = mongoose.models.PasswordResetLog;
+        if (!ResetLogModel) return;
+
+        await ResetLogModel.create({
+            userId,
+            identifierAttempted: String(identifierAttempted || '').trim().slice(0, 120),
+            username: String(username || '').trim().slice(0, 60),
+            email: String(email || '').trim().toLowerCase().slice(0, 120),
+            eventType,
+            ipAddress: getClientIp(req),
+            userAgent: String(req.headers['user-agent'] || '').trim().slice(0, 250),
+            details: String(details || '').trim().slice(0, 400)
+        });
+    } catch (err) {
+        console.error('[PASSWORD_RESET_LOG] Failed to write log:', err.message);
+    }
+}
+
 function round2(n) {
     return Math.round((Number(n) + Number.EPSILON) * 100) / 100;
 }
@@ -1077,9 +1109,19 @@ const loginLimiter = rateLimit({
 const passwordResetLimiter = rateLimit({
     windowMs: 15 * 60 * 1000,
     max: 5,
-    message: { error: 'Too many password reset attempts. Please try again in 15 minutes.' },
     standardHeaders: true,
-    legacyHeaders: false
+    legacyHeaders: false,
+    handler: async (req, res, _next, options) => {
+        const attempted = String(req.body?.identifier || '').trim().slice(0, 120);
+        await logPasswordResetEvent(req, {
+            identifierAttempted: attempted,
+            eventType: 'RATE_LIMITED',
+            details: 'Blocked by rate limiter (exceeded 5 reset attempts in 15 minutes).'
+        });
+        return res.status(options.statusCode || 429).json({
+            error: 'Too many password reset attempts. Please try again in 15 minutes.'
+        });
+    }
 });
 
 const signupVerifyLimiter = rateLimit({
@@ -1580,6 +1622,35 @@ const failedReceiptLogSchema = new mongoose.Schema({
     createdAt: { type: Date, default: Date.now, index: true }
 });
 
+const passwordResetLogSchema = new mongoose.Schema({
+    userId: { type: mongoose.Schema.Types.ObjectId, ref: 'User', default: null, index: true },
+    identifierAttempted: { type: String, default: '', maxlength: 120 },
+    username: { type: String, default: '' },
+    email: { type: String, default: '' },
+    eventType: {
+        type: String,
+        enum: [
+            'OTP_REQUESTED',
+            'UNKNOWN_ACCOUNT',
+            'SUSPENDED_ACCOUNT',
+            'INVALID_EMAIL_FORMAT',
+            'EMAIL_SEND_FAILED',
+            'RESET_SUCCESS',
+            'RESET_INVALID_OTP',
+            'RESET_LOCKED_OUT',
+            'RESET_NO_ACTIVE_OTP',
+            'RATE_LIMITED'
+        ],
+        required: true,
+        index: true
+    },
+    ipAddress: { type: String, default: 'unknown', index: true },
+    userAgent: { type: String, default: '', maxlength: 250 },
+    details: { type: String, default: '', maxlength: 400 },
+    createdAt: { type: Date, default: Date.now }
+});
+passwordResetLogSchema.index({ createdAt: 1 }, { expireAfterSeconds: 90 * 24 * 60 * 60 });
+
 const User = mongoose.model('User', userSchema);
 const PendingRegistration = mongoose.model('PendingRegistration', pendingRegistrationSchema);
 const PackagePlan = mongoose.model('PackagePlan', packagePlanSchema);
@@ -1595,6 +1666,7 @@ const Coupon = mongoose.model('Coupon', couponSchema);
 const Vendor = mongoose.model('Vendor', vendorSchema);
 const GlobalWithdrawalReceipt = mongoose.model('GlobalWithdrawalReceipt', globalWithdrawalReceiptSchema);
 const FailedReceiptLog = mongoose.model('FailedReceiptLog', failedReceiptLogSchema);
+const PasswordResetLog = mongoose.model('PasswordResetLog', passwordResetLogSchema);
 
 async function logAdminAction(req, { action, targetUserId = null, details }, session = null) {
     try {
@@ -1606,7 +1678,7 @@ async function logAdminAction(req, { action, targetUserId = null, details }, ses
                 action,
                 targetUserId,
                 details: String(details || '').slice(0, 1000),
-                ipAddress: String(req.ip || '')
+                ipAddress: getClientIp(req)
             },
             session
         );
@@ -2640,6 +2712,11 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
         }
 
         if (identifier.includes('@') && !isValidGmailAddress(identifier)) {
+            await logPasswordResetEvent(req, {
+                identifierAttempted: identifier,
+                eventType: 'INVALID_EMAIL_FORMAT',
+                details: 'Reset requested with non-Gmail email address.'
+            });
             return res.status(400).json({ error: 'Only @gmail.com email addresses are accepted on this platform.' });
         }
 
@@ -2650,7 +2727,24 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
             ]
         });
 
-        if (!user || user.status === 'SUSPENDED') {
+        if (!user) {
+            await logPasswordResetEvent(req, {
+                identifierAttempted: identifier,
+                eventType: 'UNKNOWN_ACCOUNT',
+                details: 'Password reset requested for a username/email that does not exist.'
+            });
+            return res.json({ message: genericSuccessMessage });
+        }
+
+        if (user.status === 'SUSPENDED') {
+            await logPasswordResetEvent(req, {
+                userId: user._id,
+                identifierAttempted: identifier,
+                username: user.username,
+                email: user.email,
+                eventType: 'SUSPENDED_ACCOUNT',
+                details: 'Password reset attempted on a suspended account.'
+            });
             return res.json({ message: genericSuccessMessage });
         }
 
@@ -2675,10 +2769,31 @@ app.post('/api/auth/forgot-password', passwordResetLimiter, async (req, res) => 
             </div>
         `;
 
-        await sendResendEmail({
-            to: user.email,
-            subject: 'LTRIX Password Reset Verification Code',
-            html: emailHtml
+        try {
+            await sendResendEmail({
+                to: user.email,
+                subject: 'LTRIX Password Reset Verification Code',
+                html: emailHtml
+            });
+        } catch (emailErr) {
+            await logPasswordResetEvent(req, {
+                userId: user._id,
+                identifierAttempted: identifier,
+                username: user.username,
+                email: user.email,
+                eventType: 'EMAIL_SEND_FAILED',
+                details: 'OTP generated but Resend delivery failed.'
+            });
+            throw emailErr;
+        }
+
+        await logPasswordResetEvent(req, {
+            userId: user._id,
+            identifierAttempted: identifier,
+            username: user.username,
+            email: user.email,
+            eventType: 'OTP_REQUESTED',
+            details: '6-digit reset OTP generated and emailed.'
         });
 
         return res.json({ message: genericSuccessMessage });
@@ -2701,6 +2816,11 @@ app.post('/api/auth/reset-password', passwordResetLimiter, async (req, res) => {
         }
 
         if (identifier.includes('@') && !isValidGmailAddress(identifier)) {
+            await logPasswordResetEvent(req, {
+                identifierAttempted: identifier,
+                eventType: 'INVALID_EMAIL_FORMAT',
+                details: 'Reset confirmation attempted with non-Gmail email address.'
+            });
             return res.status(400).json({ error: 'Only @gmail.com email addresses are accepted on this platform.' });
         }
 
@@ -2718,18 +2838,47 @@ app.post('/api/auth/reset-password', passwordResetLimiter, async (req, res) => {
         });
 
         if (!user) {
+            const candidate = await User.findOne({
+                $or: [
+                    { email: identifier.toLowerCase() },
+                    { username: identifier }
+                ]
+            }).select('_id username email');
+
+            await logPasswordResetEvent(req, {
+                userId: candidate ? candidate._id : null,
+                identifierAttempted: identifier,
+                username: candidate ? candidate.username : '',
+                email: candidate ? candidate.email : '',
+                eventType: 'RESET_NO_ACTIVE_OTP',
+                details: candidate
+                    ? 'Reset code submitted with no active/unexpired OTP on this account.'
+                    : 'Reset code submitted for a non-existent account.'
+            });
             return res.status(400).json({ error: 'Invalid or expired 6-digit reset code.' });
         }
 
         const otpHash = crypto.createHash('sha256').update(otp).digest('hex');
         if (!safeCompare(otpHash, user.resetPasswordOtpHash)) {
             user.resetPasswordAttempts = (user.resetPasswordAttempts || 0) + 1;
-            if (user.resetPasswordAttempts >= 5) {
+            const lockedOut = user.resetPasswordAttempts >= 5;
+            if (lockedOut) {
                 user.resetPasswordOtpHash = null;
                 user.resetPasswordExpires = null;
                 user.resetPasswordAttempts = 0;
             }
             await user.save();
+
+            await logPasswordResetEvent(req, {
+                userId: user._id,
+                identifierAttempted: identifier,
+                username: user.username,
+                email: user.email,
+                eventType: lockedOut ? 'RESET_LOCKED_OUT' : 'RESET_INVALID_OTP',
+                details: lockedOut
+                    ? 'OTP wiped after 5 consecutive incorrect verification attempts.'
+                    : `Incorrect OTP submitted (attempt ${user.resetPasswordAttempts}/5).`
+            });
             return res.status(400).json({ error: 'Invalid or expired 6-digit reset code.' });
         }
 
@@ -2741,6 +2890,15 @@ app.post('/api/auth/reset-password', passwordResetLimiter, async (req, res) => {
         await user.save();
 
         clearAuthCookie(req, res);
+
+        await logPasswordResetEvent(req, {
+            userId: user._id,
+            identifierAttempted: identifier,
+            username: user.username,
+            email: user.email,
+            eventType: 'RESET_SUCCESS',
+            details: 'Password successfully reset via email OTP; prior sessions invalidated.'
+        });
 
         await Notification.create({
             userId: user._id,
@@ -4063,6 +4221,11 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             .sort({ createdAt: -1 })
             .limit(100);
 
+        const passwordResetLogs = await PasswordResetLog.find()
+            .populate('userId', 'username email status role')
+            .sort({ createdAt: -1 })
+            .limit(100);
+
         res.json({
             settings,
             users,
@@ -4077,10 +4240,55 @@ app.get('/api/admin/overview', adminAuth, async (req, res) => {
             coupons,
             vendors,
             globalReceipts,
-            failedReceipts
+            failedReceipts,
+            passwordResetLogs
         });
     } catch (err) {
         return handleRouteError(res, err, 'ADMIN_OVERVIEW');
+    }
+});
+
+app.get('/api/admin/password-reset-logs', adminAuth, async (req, res) => {
+    try {
+        const q = String(req.query.q || '').trim().slice(0, 120);
+        const filter = String(req.query.filter || 'ALL').toUpperCase();
+
+        const query = {};
+        if (filter === 'SUSPICIOUS') {
+            query.eventType = {
+                $in: [
+                    'UNKNOWN_ACCOUNT',
+                    'SUSPENDED_ACCOUNT',
+                    'INVALID_EMAIL_FORMAT',
+                    'RESET_INVALID_OTP',
+                    'RESET_LOCKED_OUT',
+                    'RESET_NO_ACTIVE_OTP',
+                    'RATE_LIMITED',
+                    'EMAIL_SEND_FAILED'
+                ]
+            };
+        } else if (['OTP_REQUESTED', 'RESET_SUCCESS'].includes(filter)) {
+            query.eventType = filter;
+        }
+
+        if (q) {
+            const safePattern = escapeRegex(q);
+            query.$or = [
+                { ipAddress: { $regex: safePattern, $options: 'i' } },
+                { username: { $regex: safePattern, $options: 'i' } },
+                { email: { $regex: safePattern, $options: 'i' } },
+                { identifierAttempted: { $regex: safePattern, $options: 'i' } }
+            ];
+        }
+
+        const logs = await PasswordResetLog.find(query)
+            .populate('userId', 'username email status role')
+            .sort({ createdAt: -1 })
+            .limit(150);
+
+        res.json({ passwordResetLogs: logs });
+    } catch (err) {
+        return handleRouteError(res, err, 'ADMIN_PASSWORD_RESET_LOGS');
     }
 });
 
